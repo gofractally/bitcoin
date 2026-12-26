@@ -1,6 +1,6 @@
 // The wallet opens only after reading the account's public keys. PsiDE
 // bundles the JS glue into app.js and fetches the separate WASM on demand.
-const wasmUrl = "/bitcoindevkit_bg.wasm";
+import wasmUrl from "./bdk-url";
 
 import type { Account, AccountType } from "./accounts";
 import { instantiateBdk } from "./bdk";
