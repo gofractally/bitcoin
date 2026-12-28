@@ -41,6 +41,35 @@ const KeysNote = () => (
     </p>
 );
 
+export const WalletSignIn = ({ needsHome = false }: { needsHome?: boolean }) => (
+    <Card
+        icon={<ShieldCheck className="size-8" />}
+        title="Your Bitcoin wallet"
+        action={needsHome ? (
+            <p>Open Bitcoin in Home and sign in to use your wallet.</p>
+        ) : (
+            // A link, so that it can be opened in another tab; a
+            // press goes by the library, which takes the round
+            // what it needs on the way (common-lib `account`).
+            <PrimaryButton asChild className="w-full">
+                <a
+                    href={account.links.signIn()}
+                    onClick={(event) => {
+                        if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+                        event.preventDefault();
+                        void account.signIn();
+                    }}
+                >
+                    Sign in
+                </a>
+            </PrimaryButton>
+        )}
+    >
+        <p>Hold, receive and send bitcoin that only you control.</p>
+        <KeysNote />
+    </Card>
+);
+
 /**
  * What stands in place of the wallet until its keys can be used: sign in,
  * create the vault, or unlock it. Returns null when the wallet can be shown.
@@ -68,33 +97,7 @@ export const Gate = (): ReactNode => {
     // (The vault's page is at the top of a tab only: from the dock's frame the way there is slots.tsx `toVaultPage`.)
     const unlock = () => void toVaultPage((returnTo) => status.unlockUrl(returnTo));
 
-    if (!status.account)
-        return (
-            <Card
-                icon={<ShieldCheck className="size-8" />}
-                title="Your Bitcoin wallet"
-                action={
-                    // A link, so that it can be opened in another tab; a
-                    // press goes by the library, which takes the round
-                    // what it needs on the way (common-lib `account`).
-                    <PrimaryButton asChild className="w-full">
-                        <a
-                            href={account.links.signIn()}
-                            onClick={(event) => {
-                                if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
-                                event.preventDefault();
-                                void account.signIn();
-                            }}
-                        >
-                            Sign in
-                        </a>
-                    </PrimaryButton>
-                }
-            >
-                <p>Hold, receive and send bitcoin that only you control.</p>
-                <KeysNote />
-            </Card>
-        );
+    if (!status.account) return <WalletSignIn />;
     if (!status.exists)
         return (
             <Card

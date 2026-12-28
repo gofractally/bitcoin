@@ -2,7 +2,7 @@
 import { suite } from "./spec";
 const { describe, expect, it } = suite("main");
 
-import { launch } from "../ui/src/launch";
+import { isInlineDocument, launch } from "../ui/src/launch";
 
 const started: string[] = [];
 type Played = {
@@ -101,5 +101,13 @@ describe("the Bitcoin app's page, opened", () => {
         const played = play("http://localhost:5173/relay");
         expect(await load(played)).toEqual([]);
         expect(started).toEqual(["the page"]);
+    });
+});
+
+describe("inline documents", () => {
+    it("reserves the Home prompt for about:srcdoc, leaving real pages and paths alone", () => {
+        expect(isInlineDocument(new URL("about:srcdoc"))).toEqual(true);
+        expect(isInlineDocument(new URL("about:blank"))).toEqual(false);
+        expect(isInlineDocument(new URL("https://app.example/srcdoc?next=about:srcdoc"))).toEqual(false);
     });
 });
