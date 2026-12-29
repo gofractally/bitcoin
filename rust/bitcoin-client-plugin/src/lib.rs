@@ -35,7 +35,7 @@ use btcbridge::Wrapper as Service;
 use live::{Need, Value};
 use psibase::ServiceWrapper;
 use psibase_client_plugin::{envelope, host, kind, Error, Result};
-use queries::{BRIDGE_QUERY, MINE_FIELDS};
+use psio::graphql::prepared::Answer;
 
 struct Bitcoin;
 
@@ -92,59 +92,53 @@ pub fn btc(sats: u64) -> String {
 // ---------------------------------------------------------------------------
 // READING THE BRIDGE'S QUERY SERVICE
 //
-// This is the plugin's one place of query text and answer parsing: a live
-// query's fields are answered from these three reads ([`live::Need`]), and
-// nothing else in the plugin, and nothing in a view, depends on what an
-// answer of the query service looks like.
+// Each read is a prepared PQL query with typed variables. The plugin keeps
+// the selected fields as the current state for every open page.
 // ---------------------------------------------------------------------------
 
-/// The data of a GraphQL answer, or the service's refusal in words. (The
-/// answer's shape is read in `queries.rs`, beside the texts that ask it.)
-fn data(text: &str) -> Result<queries::Data> {
-    queries::data(text).map_err(Error::new)
-}
-
-/// The text of the query a read is made by. `user` is an account name the
-/// host gave, and an output is one the plugin wrote ([`live::outpoint`]):
-/// each is checked all the same, so that nothing can end the query's
-/// string.
-pub fn query_of(need: &Need, user: &str) -> Result<String> {
-    match need {
-        Need::Bridge => Ok(BRIDGE_QUERY.to_string()),
+pub fn query_of(need: &Need, user: &str) -> Result<Vec<u8>> {
+    let body = match need {
+        Need::Bridge => queries::bridge::Variables {}.request(),
         Need::Mine => {
-            if user.is_empty()
-                || !user
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            {
+            if user.is_empty() {
                 return Err(Error::new("not an account name"));
             }
-            Ok(format!("query {{ mine(owner: \"{user}\") {MINE_FIELDS} }}"))
+            let owner = psibase::AccountNumber::from_exact(user)
+                .map_err(|_| Error::new("not an account name"))?;
+            queries::mine::Variables { owner }.request()
         }
-        Need::Payout(batch) => Ok(format!("query {{ payout(batch: {batch}) }}")),
+        Need::Payout(batch) => queries::payout::Variables { batch: *batch }.request(),
         Need::Credited(outpoints) => {
-            let mut list = Vec::new();
-            for outpoint in outpoints {
-                if !outpoint.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-                    return Err(Error::new("an output is <txid>:<index>"));
-                }
-                list.push(format!("\"{outpoint}\""));
+            if outpoints.len() > 32 {
+                return Err(Error::new("at most 32 outputs at a time"));
             }
-            Ok(format!(
-                "query {{ credited(outpoints: [{}]) }}",
-                list.join(", ")
-            ))
+            queries::credited::Variables {
+                outpoints: outpoints.clone(),
+            }
+            .request()
         }
+    };
+    body.map_err(Error::new)
+}
+
+fn checked<T>(answer: std::result::Result<Answer<T>, &'static str>) -> Result<T> {
+    match answer.map_err(Error::new)? {
+        Answer::Data {
+            data: Some(data),
+            errors,
+        } if errors.is_empty() => Ok(data),
+        Answer::Refused(reason) => Err(Error::new(reason)),
+        Answer::OtherDefinitions => Err(Error::new("Bitcoin bridge query schema mismatch")),
+        _ => Err(Error::new("the bridge refused a field or returned no data")),
     }
 }
 
 /// What the query service's answer to a read says.
-pub fn value_of(need: &Need, text: &str) -> Result<Value> {
+pub fn value_of(need: &Need, body: &[u8]) -> Result<Value> {
     let unreadable = || Error::new("the bridge's answer could not be read");
-    let data = data(text)?;
     match need {
         Need::Bridge => {
-            let raw = data.bridge.ok_or_else(unreadable)?;
+            let raw = checked(queries::bridge::read(body))?.bridge;
             Ok(Value::Bridge(Bridge {
                 ready: raw.ready,
                 network: raw.network,
@@ -164,7 +158,9 @@ pub fn value_of(need: &Need, text: &str) -> Result<Value> {
             }))
         }
         Need::Mine => {
-            let raw = data.mine.ok_or_else(unreadable)?;
+            let raw = checked(queries::mine::read(body))?
+                .mine
+                .ok_or_else(unreadable)?;
             Ok(Value::Mine(Mine {
                 held: raw.held,
                 addresses: raw
@@ -178,24 +174,32 @@ pub fn value_of(need: &Need, text: &str) -> Result<Value> {
                 withdrawals: raw
                     .withdrawals
                     .into_iter()
-                    .map(|w| Withdrawal {
-                        id: w.id,
-                        address: w.address,
-                        amount: w.amount,
-                        max_fee: w.max_fee,
-                        service_fee: w.service_fee,
-                        status: w.status,
-                        batch: w.batch,
-                        signed: w.signed,
-                        txid: w.txid,
-                        can_cancel: live::can_cancel(w.status),
+                    .map(|w| {
+                        Ok(Withdrawal {
+                            id: w.id,
+                            address: w.address,
+                            amount: w.amount,
+                            max_fee: w.max_fee,
+                            service_fee: w.service_fee,
+                            status: w.status,
+                            batch: w.batch,
+                            signed: w.signed.try_into().map_err(|_| unreadable())?,
+                            txid: w.txid.id.map(hex::encode).unwrap_or_default(),
+                            can_cancel: live::can_cancel(w.status),
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<Vec<_>>>()?,
             }))
         }
-        Need::Payout(_) => Ok(Value::Payout(data.payout.ok_or_else(unreadable)?)),
+        Need::Payout(_) => Ok(Value::Payout(
+            checked(queries::payout::read(body))?
+                .payout
+                .map(|p| hex::encode(p.tx)),
+        )),
         Need::Credited(outpoints) => {
-            let credited = data.credited.ok_or_else(unreadable)?;
+            let credited = checked(queries::credited::read(body))?
+                .credited
+                .ok_or_else(unreadable)?;
             if credited.len() != outpoints.len() {
                 return Err(unreadable());
             }
@@ -207,21 +211,10 @@ pub fn value_of(need: &Need, text: &str) -> Result<Value> {
 /// Makes one read, for `user`: its value and the block it was read at (0:
 /// the node did not say).
 pub async fn read(need: &Need, user: &str) -> Result<(Value, u32)> {
-    let asked = query_of(need, user)?;
-    let stamped = match host::read(asked.clone()).await {
-        Ok(read) => read,
-        // (A client without that service: the plain query, whose answer
-        // says no block.)
-        Err(e) if e.is_unknown_method() => psibase_client_plugin::stamp::Stamped {
-            body: host::query(asked).await?.into_bytes(),
-            block: None,
-        },
-        Err(e) => return Err(e),
-    };
-    let text = String::from_utf8(stamped.body)
-        .map_err(|_| Error::new("the bridge's answer could not be read"))?;
+    let asked = host::Query::pql(query_of(need, user)?);
+    let stamped = host::proxy().read(asked).await?;
     Ok((
-        value_of(need, &text)?,
+        value_of(need, &stamped.body)?,
         stamped.block.map_or(0, |block| block.number),
     ))
 }
@@ -241,7 +234,7 @@ async fn send(action: psibase::Action) -> Result<()> {
 async fn send_all(actions: Vec<psibase::Action>) -> Result<()> {
     let mut transaction = host::transaction();
     for action in actions {
-        transaction.add(action.method.to_string(), action.rawData.to_vec());
+        transaction.add(action.method.to_string(), action.rawData.into());
     }
     transaction.submit().await?;
     live::own_command();
@@ -263,29 +256,28 @@ pub const MAX_SIBLINGS: usize = 32;
 /// The largest transaction the bridge reads, in bytes.
 pub const MAX_RAW: usize = 400_000;
 
-/// `text` as lower-case hex of `bytes` bytes (0: any whole number of
-/// bytes, at least one and at most [`MAX_RAW`]).
-fn hex_of(text: &str, bytes: usize, what: &str) -> Result<String> {
-    let text = text.trim();
-    let fits = if bytes == 0 {
-        !text.is_empty() && text.len() % 2 == 0 && text.len() <= MAX_RAW * 2
-    } else {
-        text.len() == bytes * 2
-    };
-    if !fits || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::new(format!("that is not {what}")));
-    }
-    Ok(text.to_ascii_lowercase())
+/// The Bitcoin RPC boundary is the only place proofs use display hex.
+/// Decode directly into fixed fields and flip display-order hashes once.
+fn field<const N: usize>(text: &str, what: &str) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    hex::decode_to_slice(text.trim(), &mut bytes)
+        .map_err(|_| Error::new(format!("that is not {what}")))?;
+    Ok(bytes)
+}
+fn hash(text: &str) -> Result<[u8; 32]> {
+    let mut bytes = field::<32>(text, "a Bitcoin hash")?;
+    bytes.reverse();
+    Ok(bytes)
 }
 
 /// Block headers as the relay takes them: each 80 bytes, at most 32.
-pub fn headers_checked(headers: &[String]) -> Result<Vec<String>> {
+pub fn headers_checked(headers: &[String]) -> Result<Vec<[u8; 80]>> {
     if headers.len() > MAX_HEADERS {
         return Err(Error::new("At most 32 block headers at a time."));
     }
     headers
         .iter()
-        .map(|h| hex_of(h, 80, "a Bitcoin block header"))
+        .map(|h| field(h, "a Bitcoin block header"))
         .collect()
 }
 
@@ -309,16 +301,20 @@ fn brought(count: usize) -> String {
 /// What a proof names, checked as far as this side can: the headers the
 /// relay lacks, the transaction, its block, and its Merkle branch.
 struct Proof {
-    headers: Vec<String>,
-    raw: String,
-    block: String,
-    siblings: Vec<String>,
+    headers: Vec<[u8; 80]>,
+    raw: Vec<u8>,
+    block: [u8; 32],
+    siblings: Vec<[u8; 32]>,
 }
 
 fn proof_checked(headers: &[String], raw: &str, block: &str, siblings: &[String]) -> Result<Proof> {
     let headers = headers_checked(headers)?;
-    let raw = hex_of(raw, 0, "a Bitcoin transaction")?;
-    let block = hex_of(block, 32, "a Bitcoin block's hash")?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > MAX_RAW * 2 {
+        return Err(Error::new("that is not a Bitcoin transaction"));
+    }
+    let raw = hex::decode(raw).map_err(|_| Error::new("that is not a Bitcoin transaction"))?;
+    let block = hash(block)?;
     if siblings.len() > MAX_SIBLINGS {
         return Err(Error::new(
             "That is not a Merkle branch of a Bitcoin block.",
@@ -326,8 +322,8 @@ fn proof_checked(headers: &[String], raw: &str, block: &str, siblings: &[String]
     }
     let siblings = siblings
         .iter()
-        .map(|s| hex_of(s, 32, "a Merkle branch of a Bitcoin block"))
-        .collect::<Result<Vec<String>>>()?;
+        .map(|s| hash(s))
+        .collect::<Result<Vec<_>>>()?;
     Ok(Proof {
         headers,
         raw,
@@ -339,7 +335,7 @@ fn proof_checked(headers: &[String], raw: &str, block: &str, siblings: &[String]
 /// The headers the relay lacks first (if any), then `proof`: and the
 /// sentence that says what was done (`what`: "the deposit").
 fn headers_then(
-    headers: Vec<String>,
+    headers: Vec<[u8; 80]>,
     proof: psibase::Action,
     what: &str,
 ) -> (Vec<psibase::Action>, String) {
@@ -580,24 +576,30 @@ mod tests {
         }
     }
 
-    /// A 64-bit number of an answer is a JSON number or its digits in a
-    /// string, by who compiled the query; and an answer with nothing
-    /// refused may say so with an empty list.
+    fn wire(data: Vec<u8>) -> Vec<u8> {
+        let mut response = vec![0];
+        response.extend((data.len() as u32).to_le_bytes());
+        response.extend(data);
+        response.extend(psio::to_pssz(&Vec::<psio::graphql::FieldError>::new()));
+        response
+    }
+
     #[test]
-    fn a_64_bit_number_of_an_answer_is_read_in_either_form() {
-        for held in ["1500", "\"1500\""] {
-            for errors in ["", r#","errors":[]"#, r#","errors":null"#] {
-                let text = format!(
-                    r#"{{"data":{{"mine":{{"held":{held},"addresses":[],"withdrawals":[]}}}}{errors}}}"#
-                );
-                let Ok(Value::Mine(mine)) = value_of(&Need::Mine, &text) else {
-                    panic!("{text} was not read");
-                };
-                assert_eq!(mine.held, 1500, "{text}");
-            }
+    fn all_64_bits_of_the_balance_survive_a_binary_reply() {
+        let body = wire(psio::to_pssz(&queries::mine::Data {
+            mine: Some(queries::mine::DataMine {
+                held: u64::MAX,
+                addresses: vec![],
+                withdrawals: vec![],
+            }),
+        }));
+        let Value::Mine(mine) = value_of(&Need::Mine, &body).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(mine.held, u64::MAX);
+        for n in 0..body.len() {
+            assert!(value_of(&Need::Mine, &body[..n]).is_err());
         }
-        let refused = r#"{"data":null,"errors":[{"message":"only that account may read it"}]}"#;
-        assert!(value_of(&Need::Mine, refused).is_err());
     }
 
     #[test]
@@ -655,15 +657,24 @@ mod tests {
         assert_eq!(
             actions[0].rawData.to_vec(),
             Service::pack()
-                .relayHeaders(vec![header.clone(), header.clone()])
+                .relayHeaders(vec![[0x0a; 80]; 2])
                 .rawData
                 .to_vec()
         );
-        // (A hash is written in small letters, as the chain's own text is.)
+        // Verify internal byte order with a non-symmetric Bitcoin display ID.
+        let mut expected = [0; 32];
+        expected[31] = 1;
+        assert_eq!(hash(&format!("01{}", "00".repeat(31))).unwrap(), expected);
         assert_eq!(
             actions[1].rawData.to_vec(),
             Service::pack()
-                .deposit(raw.clone(), "cd".repeat(32), vec![sibling.clone()], 1, 0)
+                .deposit(
+                    hex::decode(&raw).unwrap(),
+                    [0xcd; 32],
+                    vec![[0xef; 32]],
+                    1,
+                    0
+                )
                 .rawData
                 .to_vec()
         );
@@ -718,7 +729,7 @@ mod tests {
         assert_eq!(
             actions[1].rawData.to_vec(),
             Service::pack()
-                .complete(raw.clone(), "cd".repeat(32), vec![sibling.clone()], 1)
+                .complete(hex::decode(&raw).unwrap(), [0xcd; 32], vec![[0xef; 32]], 1)
                 .rawData
                 .to_vec()
         );
@@ -735,10 +746,32 @@ mod tests {
 
     #[test]
     fn what_is_an_accounts_own_is_read_from_the_query_services_answer() {
-        let text = r#"{"data":{"mine":{"held":999000,"addresses":[{"index":3,"address":"bcrt1qnew"},{"index":1,"address":"bcrt1qold"}],
-            "withdrawals":[{"id":2,"address":"bcrt1qto","amount":500000,"maxFee":10000,"serviceFee":100,"status":1,"batch":1,"signed":2,"txid":"00ab"},{"id":1,"address":"bcrt1qto","amount":1,"maxFee":1,"serviceFee":1,"status":0,"batch":0,"signed":0,"txid":""}]}}}"#;
-        let Value::Mine(mine) = value_of(&Need::Mine, text).unwrap() else {
-            panic!("what is the account's own");
+        use queries::mine::*;
+        let withdrawal = |status| DataMineWithdrawals {
+            id: 2,
+            address: "bcrt1qto".into(),
+            amount: 500000,
+            max_fee: 10000,
+            service_fee: 100,
+            status,
+            batch: 1,
+            signed: 2,
+            txid: btcbridge::wire::PlannedTx {
+                id: Some([0xab; 32]),
+            },
+        };
+        let body = wire(psio::to_pssz(&Data {
+            mine: Some(DataMine {
+                held: 999000,
+                addresses: vec![DataMineAddresses {
+                    index: 3,
+                    address: "bcrt1qnew".into(),
+                }],
+                withdrawals: vec![withdrawal(1), withdrawal(0)],
+            }),
+        }));
+        let Value::Mine(mine) = value_of(&Need::Mine, &body).unwrap() else {
+            unreachable!()
         };
         assert_eq!(mine.held, 999_000);
         assert_eq!(mine.addresses[0].address, "bcrt1qnew");
@@ -752,30 +785,38 @@ mod tests {
 
     #[test]
     fn a_refusal_of_the_query_service_is_a_failure_not_an_empty_answer() {
-        let text = r#"{"data":null,"errors":[{"message":"this is the account's own: only that account may read it"}]}"#;
-        assert!(value_of(&Need::Mine, text).is_err());
-        // An answer that lacks what was asked is no answer either.
-        assert!(value_of(&Need::Bridge, r#"{"data":{}}"#).is_err());
+        assert!(value_of(&Need::Mine, b"refused").is_err());
+        assert!(value_of(&Need::Bridge, &[2]).is_err());
+        assert!(value_of(&Need::Bridge, b"{}").is_err());
+        let reply = wire(psio::to_pssz(&queries::credited::Data {
+            credited: Some(vec![true]),
+        }));
         assert!(value_of(
-            &Need::Credited(vec!["ab:0".into(), "cd:1".into()]),
-            r#"{"data":{"credited":[true]}}"#
+            &Need::Credited(vec![
+                btcbridge::wire::CreditPoint {
+                    txid: [0xab; 32],
+                    vout: 0
+                };
+                2
+            ]),
+            &reply
         )
         .is_err());
     }
 
     #[test]
-    fn the_queries_name_only_what_was_checked() {
-        assert!(query_of(&Need::Mine, "alice")
-            .unwrap()
-            .contains("mine(owner: \"alice\")"));
+    fn requests_use_prepared_queries_and_typed_parameters() {
+        let asked = query_of(&Need::Mine, "alice").unwrap();
+        assert!(asked.starts_with(&queries::mine::SIGNATURE.to_le_bytes()));
+        assert_eq!(&asked[8..8 + queries::mine::PQL.len()], queries::mine::PQL);
         assert!(query_of(&Need::Mine, "").is_err());
         assert!(query_of(&Need::Mine, "a\") { held } evil(x: \"").is_err());
         let txid = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let asked = live::outpoint_asked(&format!("{}:1", txid.to_uppercase())).unwrap();
-        assert_eq!(asked, format!("{txid}:1"));
-        assert!(query_of(&Need::Credited(vec![asked]), "")
-            .unwrap()
-            .contains(&format!("\"{txid}:1\"")));
+        assert_eq!(asked.vout, 1);
+        assert_eq!(hex::encode(asked.txid), txid);
+        let request = query_of(&Need::Credited(vec![asked]), "").unwrap();
+        assert!(request.starts_with(&queries::credited::SIGNATURE.to_le_bytes()));
         for bad in [
             "",
             "ab:0",
@@ -789,6 +830,5 @@ mod tests {
                 "{bad:?} was taken as an output"
             );
         }
-        assert!(query_of(&Need::Credited(vec!["ab:0\") { x }".into()]), "").is_err());
     }
 }

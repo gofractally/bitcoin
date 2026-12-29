@@ -195,16 +195,19 @@ fn a_plan_binds_the_exact_binary_policy_and_reporting_window() {
     assert_eq!(p.id(), sha256::Hash::hash(&packed).to_byte_array());
     assert!(psio::from_pssz::<Policy>(&packed[..3]).is_err());
     let input = Input {
-        txid: "01".repeat(32),
+        txid: Hash32 {
+            display_bytes: [1; 32],
+        },
         vout: 0,
         value: 100_000,
         branch: 0,
         index: 1,
         height: 100,
     };
-    let script = hex::encode(
-        bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([9; 20])).as_bytes(),
-    );
+    let script = ScriptBytes {
+        program: bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([9; 20]))
+            .into_bytes(),
+    };
     let plan = build_plan(
         &stored,
         1,

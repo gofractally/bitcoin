@@ -14,5 +14,4 @@ btcbridge = { path = "../btcbridge" }
 psibase = "*"
 psibase_client_plugin = "*"
 psio = "*"
-serde = "*"
-serde_json = "*"
+hex = "0.4"

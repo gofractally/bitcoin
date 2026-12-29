@@ -1,9 +1,7 @@
 //! What the Bitcoin app's page shows of the bridge: ONE GraphQL schema,
 //! SERVED AS pql AND NOTHING ELSE (`psibase::serve_pql`: `POST /pql`,
-//! `GET /pql-schema`). No query text is parsed here: the app's client
-//! plugin sends text (`host::read`), which its host compiles against the
-//! published schema; a tool that posts text to `/graphql` is answered by
-//! the node's virtual door. Asked as the signed-in account.
+//! GET /pql-schema). The client plugin sends prepared binary requests,
+//! with typed parameters and block-stamped PSSZ replies.
 //!
 //! `bridge`: the bridge's and the relay's state. Anybody's to read.
 //! `mine(owner)`: what is one account's own (what the bridge holds for it,
@@ -18,6 +16,7 @@
 //! account's withdrawals in progress go on by a cursor (`mine`'s `after`,
 //! the answer's `withdrawalsNext`), a page of that number at a time, so
 //! that every one of them can be reached.
+use btcbridge::wire::{CreditPoint, PayoutBytes, PlannedTx};
 use btcbridge::{
     AddressTable, BatchTable, ConfigTable, RequestTable, RevisionTable, SignatureTable, UtxoTable,
 };
@@ -39,11 +38,34 @@ type Answer<T> = Result<T, String>;
 
 /// The id of the Bitcoin transaction a batch's revision plans, as Bitcoin
 /// shows it (the plan's own word: no signature changes it).
-fn planned_txid(batch: u32, revision: u32) -> Option<String> {
-    let r = RevisionTable::read()
-        .get_index_pk()
-        .get(&(batch, revision))?;
-    Some(r.plan.txid)
+fn planned_txid(batch: u32, revision: u32) -> Option<PlannedTx> {
+    revision_field(batch, revision, |r| {
+        use btcbridge::RevisionPsszAccessors;
+        use btcbridge_core::PlanPsszAccessors;
+        PlannedTx {
+            id: Some(
+                r.plan()
+                    .txid()
+                    .bytes()
+                    .try_into()
+                    .expect("fixed transaction ID"),
+            ),
+        }
+    })
+}
+
+/// Borrow from the host's one row buffer instead of unpacking every
+/// input, payment, policy key and both transactions to read one field.
+fn revision_field<T>(
+    batch: u32,
+    revision: u32,
+    project: impl FnOnce(psio::pssz_view::PsszView<'_, btcbridge::Revision>) -> T,
+) -> Option<T> {
+    let table = RevisionTable::read();
+    let key = table.serialize_key(0, &(batch, revision));
+    let bytes = psibase::kv_get_bytes(table.handle(), &key.data)?;
+    let view = psio::pssz_view::PsszView::new_strict(&bytes).expect("Invalid bridge revision");
+    Some(project(view))
 }
 
 /// The bridge and the Bitcoin relay it reads.
@@ -104,7 +126,7 @@ pub struct MyWithdrawal {
     /// The id of the Bitcoin transaction that pays it, once it is in a
     /// batch (the batch's transaction as it is now: a raised fee makes it
     /// another). Empty: in no batch yet.
-    pub txid: String,
+    pub txid: PlannedTx,
 }
 
 /// What is one account's own.
@@ -134,13 +156,11 @@ impl Query {
         let relay = btcrelay::Wrapper::call().findState();
         let tip = relay
             .as_ref()
-            .and_then(|r| btcrelay::Wrapper::call().findHeader(r.tip.clone()));
+            .and_then(|r| btcrelay::Wrapper::call().findHeader(r.tip));
         // A header is 80 bytes; its time is the four at 68, little-endian.
         let relay_time = tip
             .as_ref()
-            .and_then(|h| h.raw.get(136..144))
-            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            .map(u32::swap_bytes)
+            .map(|h| u32::from_le_bytes(h.raw[68..72].try_into().unwrap()))
             .unwrap_or(0);
         Bridge {
             ready: true,
@@ -255,36 +275,60 @@ impl Query {
     /// two of the three signers have signed it: what anybody may send to
     /// Bitcoin. None before that, and for no batch. Anybody's to read: it
     /// is public on Bitcoin as soon as it is sent.
-    fn payout(&self, batch: u32) -> Option<String> {
+    fn payout(&self, batch: u32) -> Option<PayoutBytes> {
         let b = BatchTable::read().get_index_pk().get(&batch)?;
-        RevisionTable::read()
-            .get_index_pk()
-            .get(&(b.id, b.current_revision))
-            .map(|r| r.raw)
-            .filter(|raw| !raw.is_empty())
+        revision_field(b.id, b.current_revision, |r| {
+            use btcbridge::RevisionPsszAccessors;
+            PayoutBytes {
+                tx: r.raw().bytes().to_vec(),
+            }
+        })
+        .filter(|raw| !raw.tx.is_empty())
     }
 
     /// For each output (`<txid>:<index>`, the id as Bitcoin shows it):
     /// whether the bridge has credited it. At most 32 at a time.
-    fn credited(&self, outpoints: Vec<String>) -> Answer<Vec<bool>> {
+    fn credited(&self, outpoints: Vec<CreditPoint>) -> Answer<Vec<bool>> {
         if outpoints.len() > MAX_OUTPOINTS {
             return Err("at most 32 outputs at a time".to_string());
         }
-        outpoints
+        let table = UtxoTable::read();
+        Ok(outpoints
             .iter()
-            .map(|outpoint| {
-                let (txid, vout) = outpoint
-                    .split_once(':')
-                    .and_then(|(txid, vout)| Some((txid, vout.parse::<u32>().ok()?)))
-                    .filter(|(txid, _)| {
-                        txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())
-                    })
-                    .ok_or_else(|| "an output is <txid>:<index>".to_string())?;
-                Ok(UtxoTable::read()
-                    .get_index_pk()
-                    .get(&format!("{}:{:08x}", txid.to_lowercase(), vout))
-                    .is_some())
+            .map(|item| {
+                let key = table.serialize_key(
+                    0,
+                    &btcbridge_core::OutputId {
+                        txid: btcbridge_core::Hash32 {
+                            display_bytes: item.txid,
+                        },
+                        vout: item.vout,
+                    },
+                );
+                psibase::kv_get_bytes(table.handle(), &key.data).is_some()
             })
-            .collect()
+            .collect())
+    }
+}
+
+#[cfg(test)]
+#[path = "../../bitcoin-client-plugin/src/queries.rs"]
+mod prepared;
+
+#[cfg(test)]
+#[test]
+fn prepared_queries_match_the_published_fields_and_argument_types() {
+    use prepared::{bridge, credited, mine, payout};
+    use psio::graphql as q;
+    let schema = q::schema_of::<Query>().unwrap();
+    for (text, signature, request) in [
+        (bridge::TEXT, bridge::SIGNATURE, bridge::PQL),
+        (mine::TEXT, mine::SIGNATURE, mine::PQL),
+        (credited::TEXT, credited::SIGNATURE, credited::PQL),
+        (payout::TEXT, payout::SIGNATURE, payout::PQL),
+    ] {
+        let compiled = q::Query::prepare(&schema, text, None, &q::Variables::new(), None).unwrap();
+        assert_eq!(compiled.signature, signature, "{text}");
+        assert_eq!(compiled.pql, request, "{text}");
     }
 }

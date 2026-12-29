@@ -103,16 +103,15 @@ pub mod service {
                 else {
                     return bad_request("Invalid vout");
                 };
-                if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                use psio::json::TextForm;
+                let Some(txid) = btcbridge_core::Hash32::from_text(txid) else {
                     return bad_request("Invalid txid");
-                }
+                };
                 return reply(
                     200,
-                    UtxoTable::read().get_index_pk().get(&format!(
-                        "{}:{:08x}",
-                        txid.to_lowercase(),
-                        vout
-                    )),
+                    UtxoTable::read()
+                        .get_index_pk()
+                        .get(&btcbridge_core::OutputId { txid, vout }),
                 );
             }
             if path == "/addresses" {

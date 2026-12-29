@@ -7,7 +7,9 @@
 //! A batch is several rows, removed a step at a time with its own row last: while its own row is
 //! there it is answered as BEING CLEANED UP ([`being_cleaned`]).
 use btcbridge::*;
+use btcbridge_core::{Hash32, OutputId, ScriptBytes};
 use psibase::*;
+use psio::json::TextForm;
 use psio::{json::JsonText, to_json};
 use std::collections::BTreeMap;
 fn decode(value: &str) -> Result<String, String> {
@@ -51,28 +53,25 @@ fn parameters(query: &str) -> Result<BTreeMap<String, String>, String> {
     }
     Ok(result)
 }
-fn key_cursor(value: &str) -> Result<String, String> {
+fn key_cursor(value: &str) -> Result<OutputId, String> {
     let (txid, vout) = value.split_once('-').ok_or("Invalid cursor")?;
-    if txid.len() != 64
-        || vout.len() != 8
-        || !txid
-            .bytes()
-            .chain(vout.bytes())
-            .all(|b| b.is_ascii_hexdigit())
-    {
+    if vout.len() != 8 || !vout.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid cursor".into());
     }
-    Ok(format!("{}:{}", txid.to_lowercase(), vout.to_lowercase()))
+    Ok(OutputId {
+        txid: Hash32::from_text(txid).ok_or("Invalid cursor")?,
+        vout: u32::from_str_radix(vout, 16).map_err(|_| "Invalid cursor")?,
+    })
 }
-fn height_cursor(value: &str) -> Result<(u32, String), String> {
+fn height_cursor(value: &str) -> Result<(u32, OutputId), String> {
     let (height, key) = value.split_once('-').ok_or("Invalid cursor")?;
     Ok((
         height.parse().map_err(|_| "Invalid cursor")?,
         key_cursor(key)?,
     ))
 }
-fn cursor(height: u32, id: &str) -> String {
-    format!("{}-{}", height, id.replace(':', "-"))
+fn cursor(height: u32, id: &OutputId) -> String {
+    format!("{height}-{}-{:08x}", id.txid, id.vout)
 }
 // Public explorer HTTP is the sole text boundary. Build typed answers from
 // the stored rows, then encode each answer once, just before sending it.
@@ -121,7 +120,7 @@ struct RetiredRequest {
     id: u64,
     owner: AccountNumber,
     address: String,
-    script: String,
+    script: ScriptBytes,
     amount: u64,
     max_fee: u64,
     service_fee: u64,
@@ -129,7 +128,7 @@ struct RetiredRequest {
     status: Option<u8>,
     batch: u32,
     paid_fee: u64,
-    txid: String,
+    txid: btcbridge_core::PaymentId,
     finished: u64,
     cancelled_from: Option<u8>,
     reason: String,
@@ -165,7 +164,7 @@ struct RevisionSummary {
     published_signers: Vec<u8>,
     batch: u32,
     revision: u32,
-    txid: String,
+    txid: Hash32,
     fee: u64,
     change: u64,
     input_count: u32,
@@ -205,7 +204,7 @@ fn revision_summary(r: &Revision) -> RevisionSummary {
         published_signers,
         batch: r.batch,
         revision: r.revision,
-        txid: plan.txid.clone(),
+        txid: plan.txid,
         fee: plan.fee,
         change: plan.change,
         input_count: plan.inputs.len() as u32,
@@ -221,7 +220,7 @@ fn displayed_revision(batch: &Batch) -> u32 {
     if batch.status == 1 {
         TxTable::read()
             .get_index_pk()
-            .get(&batch.txid)
+            .get(&batch.txid.paid.expect("Settled batch has no transaction"))
             .map(|r| r.revision)
             .unwrap_or(batch.current_revision)
     } else {
@@ -258,7 +257,7 @@ struct Cleaning {
 #[derive(psio::JsonText)]
 struct RevisionItem {
     revision: u32,
-    txid: String,
+    txid: Hash32,
     ready: bool,
 }
 #[derive(psio::JsonText)]
@@ -414,7 +413,7 @@ fn batch_detail(id: u32) -> Result<String, String> {
                         signer: l.signer,
                         request: l.request,
                         published: r.is_some_and(|r| !r.signature.is_empty()),
-                        hash: r.map(|r| r.hash.clone()),
+                        hash: r.map(|r| btcbridge_core::hex::encode(r.hash)),
                     }
                 })
                 .collect();
@@ -437,8 +436,8 @@ fn batch_detail(id: u32) -> Result<String, String> {
     Ok(to_json(&BatchDetail {
         batch: b,
         transaction,
-        raw: revision.raw,
-        unsigned: plan.unsigned,
+        raw: btcbridge_core::hex::encode(&revision.raw),
+        unsigned: btcbridge_core::hex::encode(&plan.unsigned),
         providers,
         inputs,
         withdrawals,
@@ -475,7 +474,7 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
                 }
                 let row = ScriptTable::read()
                     .get_index_pk()
-                    .get(&script.to_lowercase())
+                    .get(&ScriptBytes::from_text(script).ok_or("Invalid output script")?)
                     .filter(|s| s.branch == 0)
                     .and_then(|s| AddressTable::read().get_index_pk().get(&s.index));
                 Ok(to_json(&row))
@@ -489,7 +488,7 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
                         .unwrap_or_default();
                     UtxoTable::read()
                         .get_index_pk()
-                        .range(start.clone()..)
+                        .range(start..)
                         .filter(|r| after.is_none() || r.id > start)
                         .take(limit + 1)
                         .collect::<Vec<_>>()
@@ -501,20 +500,18 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
                     let (height, id) = after
                         .map(|s| height_cursor(s))
                         .transpose()?
-                        .unwrap_or((0, String::new()));
+                        .unwrap_or((0, OutputId::default()));
                     UtxoTable::read()
                         .get_index_by_status()
-                        .range((status, height, id.clone())..=(status, u32::MAX, "z".into()))
-                        .filter(|u| {
-                            after.is_none() || (u.height, u.id.as_str()) > (height, id.as_str())
-                        })
+                        .range((status, height, id)..=(status, u32::MAX, OutputId::MAX))
+                        .filter(|u| after.is_none() || (u.height, u.id) > (height, id))
                         .take(limit + 1)
                         .collect::<Vec<_>>()
                 };
                 let next = if rows.len() > limit {
                     rows.get(limit - 1).map(|r| {
                         if status == "all" {
-                            r.id.replace(':', "-")
+                            format!("{}-{:08x}", r.id.txid, r.id.vout)
                         } else {
                             cursor(r.height, &r.id)
                         }
@@ -549,30 +546,33 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
                 if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err("Invalid transaction ID".into());
                 }
-                Ok(to_json(
-                    &TxTable::read().get_index_pk().get(&txid.to_lowercase()),
-                ))
+                Ok(to_json(&TxTable::read().get_index_pk().get(
+                    &Hash32::from_text(txid).ok_or("Invalid transaction ID")?,
+                )))
             }
             // Credited deposits' receipts, newest first by the height of the Bitcoin block the
             // deposit is in (then by output id), all or one account's. The cursor is the last
             // row's `<height>-<txid>-<output, 8 hex digits>`. A receipt that was cleaned up is
             // not listed.
             "/explorer/deposits" => {
-                let end = after
-                    .map(|s| height_cursor(s))
-                    .transpose()?
-                    .unwrap_or((u32::MAX, "z".into()));
+                use std::ops::Bound::*;
+                let end = after.map(|s| height_cursor(s)).transpose()?;
                 let rows = if let Some(owner) = owner {
                     DepositTable::read()
                         .get_index_by_owner()
-                        .range((owner, 0, String::new())..(owner, end.0, end.1))
+                        .range((
+                            Included((owner, 0, OutputId::default())),
+                            end.map_or(Included((owner, u32::MAX, OutputId::MAX)), |(h, k)| {
+                                Excluded((owner, h, k))
+                            }),
+                        ))
                         .rev()
                         .take(limit + 1)
                         .collect::<Vec<_>>()
                 } else {
                     DepositTable::read()
                         .get_index_by_height()
-                        .range(..end)
+                        .range((Unbounded, end.map_or(Unbounded, Excluded)))
                         .rev()
                         .take(limit + 1)
                         .collect::<Vec<_>>()

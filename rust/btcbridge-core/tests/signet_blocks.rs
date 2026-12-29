@@ -1,9 +1,10 @@
 //! BIP 325 block signatures against real default-signet blocks, and the forgeries they exist to stop.
 use bitcoin::{block::Header, hashes::Hash};
-use btcbridge_core::signet::{split_commitment, DEFAULT_SIGNET_CHALLENGE, SIGNET_HEADER};
+use btcbridge_core::signet::{split_commitment, SIGNET_HEADER};
 use btcbridge_core::*;
 use serde_json::Value;
 
+pub const DEFAULT_SIGNET_CHALLENGE: &str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
 struct Block {
     height: u64,
     header: Header,
@@ -68,6 +69,12 @@ fn real_blocks_from_both_signers_verify() {
     assert_eq!(all.len(), 7);
     for b in &all {
         check_pow(&b.header, "signet").unwrap();
+        let branch = b
+            .branch
+            .iter()
+            .map(|s| s.parse::<bitcoin::Txid>().unwrap().to_byte_array())
+            .collect::<Vec<_>>();
+        verify_signet_bytes(&b.header, &hex::decode(&b.coinbase).unwrap(), &branch, &p).unwrap();
         verify_signet_block(&b.header, &b.coinbase, &b.branch, &p)
             .unwrap_or_else(|e| panic!("block {}: {e}", b.height));
     }
@@ -265,6 +272,7 @@ fn missing_solution_wrong_challenge_and_wrong_proof_are_refused() {
     let commitment = tx.output[1].script_pubkey.as_bytes().to_vec();
     let (stripped, solution) = split_commitment(&commitment).unwrap();
     assert_eq!(solution.len(), 75);
+    assert!(commitment.as_ptr_range().contains(&solution.as_ptr()));
     assert!(stripped.ends_with(&[&[4u8][..], &SIGNET_HEADER[..]].concat()));
     assert!(split_commitment(&stripped).is_none());
     let mut without = tx.clone();

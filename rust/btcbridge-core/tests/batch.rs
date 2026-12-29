@@ -36,7 +36,9 @@ fn live() -> Policy {
 }
 fn input(n: u8, value: u64) -> Input {
     Input {
-        txid: format!("{n:02x}").repeat(32),
+        txid: Hash32 {
+            display_bytes: [n; 32],
+        },
         vout: 0,
         value,
         branch: 0,
@@ -47,7 +49,9 @@ fn input(n: u8, value: u64) -> Input {
 fn pay(id: u64, script: &ScriptBuf, amount: u64, max_fee: u64) -> Payment {
     Payment {
         id,
-        script: hex::encode(script.as_bytes()),
+        script: ScriptBytes {
+            program: script.as_bytes().to_vec(),
+        },
         amount,
         max_fee,
     }
@@ -325,6 +329,8 @@ fn no_well_formed_request_makes_the_choice_fail_and_each_is_in_one_place() {
     assert_eq!(cases, 400);
     // A malformed stored request is a defect, reported as an error, not a set-aside.
     let mut bad = pay(1, &p2wpkh(), 5000, 1000);
-    bad.script = "zz".into();
+    bad.script = ScriptBytes {
+        program: vec![0xff],
+    };
     assert!(choose_batch(&p, 1, &[input(1, 10_000)], &[bad]).is_err());
 }

@@ -81,6 +81,7 @@ pub fn held_for(account: AccountNumber) -> Address {
     Address::held(SERVICE, account, HELD)
 }
 pub mod tables;
+pub mod wire;
 pub use tables::tables::*;
 
 /// THE BRIDGE'S UI EVENTS (gofractally/psibase#2583): what the app's client
@@ -110,8 +111,6 @@ pub mod ui {
     pub const MAX_REASON: usize = 160;
     /// The most bytes of a Bitcoin network's name as the relay names it.
     pub const MAX_NETWORK: usize = 16;
-    /// A Bitcoin transaction's id as Bitcoin shows it: 64 hex digits.
-    pub const TXID: usize = 64;
 
     /// A withdrawal's `status` (the `Withdrawal` row's, and
     /// [`BridgeUi::Request`]'s).
@@ -173,7 +172,7 @@ pub mod ui {
         #[bit(2)]
         Credited {
             owner: AccountNumber,
-            txid: BoundedString<TXID>,
+            txid: [u8; 32],
             vout: u32,
             value: u64,
             credited: u64,
@@ -195,7 +194,7 @@ pub mod ui {
             service_fee: u64,
             status: u8,
             batch: u32,
-            txid: BoundedString<TXID>,
+            txid: Option<[u8; 32]>,
         },
         /// THE BRIDGE NOW HAS `signed` OF THE THREE SIGNERS' SIGNATURES
         /// for `batch`'s Bitcoin transaction `txid` (`gather`); 0: the
@@ -209,7 +208,7 @@ pub mod ui {
         Signed {
             batch: u32,
             signed: u8,
-            txid: BoundedString<TXID>,
+            txid: [u8; 32],
         },
     }
 }
@@ -249,14 +248,14 @@ fn say_request(r: &Withdrawal) {
         service_fee: r.service_fee,
         status: r.status,
         batch: r.batch,
-        txid: said(&r.txid),
+        txid: r.txid.paid.map(|id| id.display_bytes),
     }
     .emit(&[r.owner]);
 }
 /// Says how many signatures the bridge has for a batch's transaction
 /// `txid`, to the accounts whose withdrawals it pays (a batch pays at most
 /// 32).
-fn say_signed(b: &Batch, signed: u8, txid: &str) {
+fn say_signed(b: &Batch, signed: u8, txid: &btc::Hash32) {
     let mut owners: Vec<AccountNumber> = b
         .requests
         .iter()
@@ -268,7 +267,7 @@ fn say_signed(b: &Batch, signed: u8, txid: &str) {
     BridgeUi::Signed {
         batch: b.id,
         signed,
-        txid: said(txid),
+        txid: txid.display_bytes,
     }
     .emit(&owners);
 }
@@ -307,11 +306,9 @@ pub fn deposit_fee_said(at: u64) -> (u16, u16, u64) {
 }
 /// The chain's time, in seconds.
 pub fn now() -> u64 {
-    psibase::services::transact::Wrapper::call()
-        .currentBlock()
-        .time
-        .floor::<psibase::psio::time::Seconds>()
-        .ticks() as u64
+    // The trusted Transact header view yields the TimePointSec32 ticks
+    // without unpacking consensus data. The sender is this service.
+    u64::from(signing::block_info().2)
 }
 fn live() -> Config {
     let c = config();
@@ -360,23 +357,23 @@ fn credit(token: u32, owner: AccountNumber, amount: u64, memo: &str) {
         );
     }
 }
-fn outpoint(txid: &str, vout: u32) -> String {
-    format!("{}:{:08x}", txid, vout)
+fn outpoint(txid: &btc::Hash32, vout: u32) -> btc::OutputId {
+    btc::OutputId { txid: *txid, vout }
 }
 fn proof(
-    raw: &str,
-    block: &str,
-    siblings: &[String],
+    raw: &[u8],
+    block: [u8; 32],
+    siblings: &[[u8; 32]],
     position: u32,
-) -> (btc::bitcoin::Transaction, btcrelay::HeaderRow) {
-    let h = btcrelay::Wrapper::call().check(block.to_string());
-    let tx = must(btc::prove_transaction(
+) -> (btc::bitcoin::Transaction, btcrelay::HeaderRow, btc::Hash32) {
+    let h = btcrelay::Wrapper::call().check(block);
+    let (tx, txid) = must(btc::prove_bytes(
         raw,
-        &must(btc::header(&h.raw)),
+        &must(btc::header_bytes(&h.raw)),
         siblings,
         position,
     ));
-    (tx, h)
+    (tx, h, btc::Hash32::from_id(txid))
 }
 fn revision(batch: u32, rev: u32) -> Revision {
     RevisionTable::read()
@@ -384,33 +381,34 @@ fn revision(batch: u32, rev: u32) -> Revision {
         .get(&(batch, rev))
         .expect("Unknown batch revision")
 }
-fn store_revision(c: &Config, batch: u32, rev: u32, plan: &btc::Plan, p: &btc::Policy) {
-    let block = psibase::services::transact::Wrapper::call()
-        .currentBlock()
-        .blockNum;
+fn store_revision(batch: u32, rev: u32, plan: btc::Plan, p: &btc::Policy) -> btc::Hash32 {
+    let txid = plan.txid;
+    let block = signing::block_info().0;
     RevisionTable::read_write()
         .put(&Revision {
             batch,
             revision: rev,
-            plan: plan.clone(),
+            plan,
             policy: p.clone(),
             authorized_block: block,
             created: now(),
-            raw: String::new(),
+            raw: Vec::new(),
         })
         .unwrap();
     // NEVER CLEANED UP: the guard that this transaction is no deposit, and how `complete` finds
     // its batch. It outlives the batch's own rows.
     TxTable::read_write()
         .put(&TxRecord {
-            txid: plan.txid.clone(),
+            txid,
             batch,
             revision: rev,
         })
         .unwrap();
     // (Nor is the change's script: what says the change is the bridge's.)
     let script = must(btc::custody_script(p, 1, batch));
-    let key = btc::hex::encode(script.as_bytes());
+    let key = btc::ScriptBytes {
+        program: script.into_bytes(),
+    };
     if ScriptTable::read().get_index_pk().get(&key).is_none() {
         ScriptTable::read_write()
             .put(&CustodyScript {
@@ -421,7 +419,7 @@ fn store_revision(c: &Config, batch: u32, rev: u32, plan: &btc::Plan, p: &btc::P
             })
             .unwrap();
     }
-    let _ = c;
+    txid
 }
 /// The reporting window's closed frontier under the relay's canonical tip as this action sees
 /// it. Stored, and only ever raised, so closing is final.
@@ -474,7 +472,7 @@ fn prune_deposits(now: u64, n: u32) -> u32 {
     let mut gone = 0;
     for d in DepositTable::read()
         .get_index_by_credited()
-        .range(..(before, String::new()))
+        .range(..(before, btc::OutputId::default()))
         .take(n.min(MAX_CLEAN) as usize)
     {
         DepositTable::read_write().remove(&d);
@@ -686,7 +684,9 @@ pub mod service {
         assert!(index < 1 << 31, "Deposit derivation exhausted");
         let owner = get_sender();
         let address = must(btc::custody_address(p, 0, index));
-        let script = btc::hex::encode(must(btc::custody_script(p, 0, index)).as_bytes());
+        let script = btc::ScriptBytes {
+            program: must(btc::custody_script(p, 0, index)).into_bytes(),
+        };
         assert!(
             ScriptTable::read().get_index_pk().get(&script).is_none(),
             "Custody script already assigned"
@@ -783,21 +783,20 @@ pub mod service {
     /// nobody's word for a header and checks each of these as it checks any, so this adds
     /// nothing to what the relay accepts; a header it already has is passed over.
     #[action]
-    fn relayHeaders(headers: Vec<String>) {
+    fn relayHeaders(headers: Vec<[u8; 80]>) {
         btcrelay::Wrapper::call().headers(headers);
     }
     #[action]
-    fn deposit(raw: String, block: String, siblings: Vec<String>, position: u32, vout: u32) {
+    fn deposit(raw: Vec<u8>, block: [u8; 32], siblings: Vec<[u8; 32]>, position: u32, vout: u32) {
         let mut c = live();
         let p = &c.policy;
-        let (tx, h) = proof(&raw, &block, &siblings, position);
+        let (tx, h, txid) = proof(&raw, block, &siblings, position);
         // A deposit is reported before the relay's tip reaches its block plus the policy's
         // `report_blocks`.
         assert!(
             btc::window_open(closed_frontier(p), h.height),
             "The reporting window of this deposit's block has closed"
         );
-        let txid = tx.compute_txid().to_string();
         let id = outpoint(&txid, vout);
         assert!(
             UtxoTable::read().get_index_pk().get(&id).is_none(),
@@ -813,7 +812,7 @@ pub mod service {
                 UtxoTable::read()
                     .get_index_pk()
                     .get(&outpoint(
-                        &input.previous_output.txid.to_string(),
+                        &btc::Hash32::from_id(input.previous_output.txid),
                         input.previous_output.vout
                     ))
                     .is_none(),
@@ -821,7 +820,10 @@ pub mod service {
             );
         }
         let output = tx.output.get(vout as usize).expect("Deposit output index");
-        let script = btc::hex::encode(output.script_pubkey.as_bytes());
+        assert!(output.script_pubkey.is_p2wsh(), "Not a custody script");
+        let script = btc::ScriptBytes {
+            program: output.script_pubkey.as_bytes().to_vec(),
+        };
         let binding = ScriptTable::read()
             .get_index_pk()
             .get(&script)
@@ -844,14 +846,14 @@ pub mod service {
         // is refused as it is today.
         UtxoTable::read_write()
             .put(&Utxo {
-                id: id.clone(),
-                txid: txid.clone(),
+                id,
+                txid,
                 vout,
                 value,
                 branch: 0,
                 index: binding.index,
                 height: h.height,
-                block: block.clone(),
+                block: btc::Hash32::internal(block),
                 status: 0,
                 batch: 0,
             })
@@ -881,7 +883,7 @@ pub mod service {
         );
         BridgeUi::Credited {
             owner: binding.owner,
-            txid: said(&txid),
+            txid: txid.display_bytes,
             vout,
             value,
             credited: net,
@@ -905,7 +907,7 @@ pub mod service {
                 fee_bps: fees.fee_bps,
                 publisher_bps: fees.publisher_bps,
                 height: h.height,
-                block: block.clone(),
+                block: btc::Hash32::internal(block),
                 credited_at,
             })
             .unwrap();
@@ -928,7 +930,9 @@ pub mod service {
             "Withdrawal fee cap limit"
         );
         let destination = must(btc::destination(p, &address));
-        let script = btc::hex::encode(destination.as_bytes());
+        let script = btc::ScriptBytes {
+            program: destination.into_bytes(),
+        };
         assert!(
             ScriptTable::read().get_index_pk().get(&script).is_none(),
             "Withdraw to an external Bitcoin address"
@@ -938,7 +942,7 @@ pub mod service {
         // that works: the amount and all fees are settled before anything is set aside.
         let candidates: Vec<_> = UtxoTable::read()
             .get_index_by_status()
-            .range((0, 0, String::new())..=(0, u32::MAX, "z".into()))
+            .range((0, 0, btc::OutputId::default())..=(0, u32::MAX, btc::OutputId::MAX))
             .take(256)
             .map(|u| u.input())
             .collect();
@@ -982,7 +986,7 @@ pub mod service {
             status: 0,
             batch: 0,
             paid_fee: 0,
-            txid: String::new(),
+            txid: btc::PaymentId::default(),
             finished: 0,
             cancelled_from: None,
         };
@@ -1068,7 +1072,7 @@ pub mod service {
         );
         let candidates: Vec<_> = UtxoTable::read()
             .get_index_by_status()
-            .range((0, 0, String::new())..=(0, u32::MAX, "z".into()))
+            .range((0, 0, btc::OutputId::default())..=(0, u32::MAX, btc::OutputId::MAX))
             .take(256)
             .map(|u| u.input())
             .collect();
@@ -1140,11 +1144,11 @@ pub mod service {
             u.batch = id;
             UtxoTable::read_write().put(&u).unwrap();
         }
-        for mut r in requests.clone() {
+        for r in &mut requests {
             r.status = 1;
             r.batch = id;
-            RequestTable::read_write().put(&r).unwrap();
-            say_request(&r);
+            RequestTable::read_write().put(r).unwrap();
+            say_request(r);
         }
         let batch = Batch {
             id,
@@ -1152,17 +1156,17 @@ pub mod service {
             created: now(),
             current_revision: 0,
             requests: requests.iter().map(|r| r.id).collect(),
-            txid: String::new(),
+            txid: btc::PaymentId::default(),
             settled: 0,
         };
         // AN OUTSTANDING BATCH IS NEVER CLEANED UP, however old, nor are its revisions,
         // signatures and signing links: they are a payment the bridge has still to see proven.
         // It becomes history when it is settled (`complete`), and not before.
         BatchTable::read_write().put(&batch).unwrap();
-        store_revision(&c, id, 0, &plan, p);
+        let txid = store_revision(id, 0, plan, p);
         // (The transaction is fixed, and nobody has signed it yet: whoever
         // it pays knows its id from here on.)
-        say_signed(&batch, 0, &plan.txid);
+        say_signed(&batch, 0, &txid);
         c.next_batch = c.next_batch.checked_add(1).expect("Batch IDs exhausted");
         save(&c);
         id
@@ -1200,18 +1204,20 @@ pub mod service {
             "Replacement must retain every input"
         );
         // Minimum incremental relay fee: conservatively at least one sat/vbyte of the old template.
-        let tx: btc::bitcoin::Transaction = must(btc::decode(&previous.unsigned, 100000));
+        let tx: btc::bitcoin::Transaction =
+            btc::bitcoin::consensus::deserialize(&previous.unsigned)
+                .expect("Invalid unsigned transaction");
         assert!(
             plan.fee >= previous.fee + tx.vsize() as u64,
             "Insufficient replacement fee increment"
         );
         b.current_revision += 1;
-        store_revision(&c, batch, b.current_revision, &plan, &p);
+        let txid = store_revision(batch, b.current_revision, plan, &p);
         BatchTable::read_write().put(&b).unwrap();
         // (A new transaction: nobody has signed it yet.)
-        say_signed(&b, 0, &plan.txid);
+        say_signed(&b, 0, &txid);
     }
-    fn sign(batch: u32, rev: u32, signer: u8, signatures: Vec<String>) {
+    fn sign(batch: u32, rev: u32, signer: u8, signatures: Vec<Vec<u8>>) {
         let _c = live();
         let b = BatchTable::read()
             .get_index_pk()
@@ -1220,9 +1226,8 @@ pub mod service {
         assert_eq!(b.status, 0, "Batch already completed");
         assert_eq!(rev, b.current_revision, "Superseded revision");
         let mut r = revision(batch, rev);
-        let current = psibase::services::transact::Wrapper::call().currentBlock();
         assert!(
-            current.commitNum >= r.authorized_block,
+            signing::block_info().1 >= r.authorized_block,
             "Batch authorization is not irreversible"
         );
         let p = &r.policy;
@@ -1275,6 +1280,7 @@ pub mod service {
         let plan = &r.plan;
         must(btc::check_plan(p, plan));
         let custody = CustodyKeyTable::read().get_index_pk().get(&signer).unwrap();
+        let mut signing = must(btc::Signing::new(p, plan));
         let mut count = 0;
         for (n, input) in plan.inputs.iter().enumerate() {
             if SigningLinkTable::read()
@@ -1284,11 +1290,11 @@ pub mod service {
             {
                 continue;
             }
-            let digest = must(btc::sighash(p, plan, n));
+            let digest = must(signing.digest(n));
             let request = signing::Wrapper::call().requestHash(
                 custody.key,
                 vec![input.branch, input.index],
-                btc::hex::encode(digest.as_ref()),
+                *digest.as_ref(),
             );
             SigningLinkTable::read_write()
                 .put(&SigningLink {
@@ -1324,21 +1330,18 @@ pub mod service {
                 vec![input.branch, input.index],
                 "Signature derivation mismatch"
             );
-            let sig = btc::bitcoin::secp256k1::ecdsa::Signature::from_compact(&must(
-                btc::hex::decode(&response.signature).map_err(|e| e.to_string()),
-            ))
-            .expect("Signature not ready");
+            let sig = btc::bitcoin::secp256k1::ecdsa::Signature::from_compact(&response.signature)
+                .expect("Signature not ready");
             let mut bytes = sig.serialize_der().to_vec();
             bytes.push(1);
-            signatures.push(btc::hex::encode(bytes));
+            signatures.push(bytes);
         }
         sign(batch, rev, signer, signatures);
     }
     #[action]
-    fn complete(raw: String, block: String, siblings: Vec<String>, position: u32) {
+    fn complete(raw: Vec<u8>, block: [u8; 32], siblings: Vec<[u8; 32]>, position: u32) {
         let mut c = live();
-        let (tx, h) = proof(&raw, &block, &siblings, position);
-        let txid = tx.compute_txid().to_string();
+        let (tx, h, txid) = proof(&raw, block, &siblings, position);
         let reference = TxTable::read()
             .get_index_pk()
             .get(&txid)
@@ -1367,13 +1370,13 @@ pub mod service {
         UtxoTable::read_write()
             .put(&Utxo {
                 id: outpoint(&txid, index),
-                txid: txid.clone(),
+                txid,
                 vout: index,
                 value: plan.change,
                 branch: 1,
                 index: b.id,
                 height: h.height,
-                block: block.clone(),
+                block: btc::Hash32::internal(block),
                 status: 0,
                 batch: 0,
             })
@@ -1415,7 +1418,7 @@ pub mod service {
             );
             // PAID: the request stays a row, with when. From here on it is history.
             w.status = 2;
-            w.txid = txid.clone();
+            w.txid.paid = Some(txid);
             w.paid_fee = *fee;
             w.finished = at;
             RequestTable::read_write().put(&w).unwrap();
@@ -1429,7 +1432,7 @@ pub mod service {
         // SETTLED: the batch stays a row, with when. From here on it is history, with its
         // revisions, signatures and signing links.
         b.status = 1;
-        b.txid = txid;
+        b.txid.paid = Some(txid);
         b.settled = at;
         BatchTable::read_write().put(&b).unwrap();
         // A newly settled batch removes rows of up to two expired ones, at most
@@ -1439,14 +1442,11 @@ pub mod service {
         save(&c);
     }
     #[action]
-    fn reportSpend(raw: String, block: String, siblings: Vec<String>, position: u32) {
+    fn reportSpend(raw: Vec<u8>, block: [u8; 32], siblings: Vec<[u8; 32]>, position: u32) {
         let mut c = live();
-        let (tx, _h) = proof(&raw, &block, &siblings, position);
+        let (tx, _h, txid) = proof(&raw, block, &siblings, position);
         assert!(
-            TxTable::read()
-                .get_index_pk()
-                .get(&tx.compute_txid().to_string())
-                .is_none(),
+            TxTable::read().get_index_pk().get(&txid).is_none(),
             "Use complete for an authorized batch"
         );
         assert!(tx.input.len() <= 256, "Spend report input limit");
@@ -1455,7 +1455,7 @@ pub mod service {
             if UtxoTable::read()
                 .get_index_pk()
                 .get(&outpoint(
-                    &input.previous_output.txid.to_string(),
+                    &btc::Hash32::from_id(input.previous_output.txid),
                     input.previous_output.vout,
                 ))
                 .is_some()
@@ -1465,7 +1465,7 @@ pub mod service {
         }
         assert!(found, "Transaction spends no tracked bridge output");
         c.paused = true;
-        c.reason = format!("Unexpected Bitcoin spend {}", tx.compute_txid());
+        c.reason = format!("Unexpected Bitcoin spend {txid}");
         ConfigTable::read_write().put(&c).unwrap();
         say_terms(&c);
         btcrelay::Wrapper::call().protect(block);

@@ -36,7 +36,9 @@ fn live() -> Policy {
 }
 fn input(n: u8, value: u64) -> Input {
     Input {
-        txid: format!("{n:02x}").repeat(32),
+        txid: Hash32 {
+            display_bytes: [n; 32],
+        },
         vout: 0,
         value,
         branch: 0,
@@ -47,7 +49,9 @@ fn input(n: u8, value: u64) -> Input {
 fn pay(id: u64, script: &ScriptBuf, amount: u64, max_fee: u64) -> Payment {
     Payment {
         id,
-        script: hex::encode(script.as_bytes()),
+        script: ScriptBytes {
+            program: script.as_bytes().to_vec(),
+        },
         amount,
         max_fee,
     }

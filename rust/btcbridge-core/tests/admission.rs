@@ -34,7 +34,9 @@ fn live() -> Policy {
 }
 fn input(n: u8, value: u64) -> Input {
     Input {
-        txid: format!("{n:02x}").repeat(32),
+        txid: Hash32 {
+            display_bytes: [n; 32],
+        },
         vout: 0,
         value,
         branch: 0,
@@ -42,17 +44,22 @@ fn input(n: u8, value: u64) -> Input {
         height: 100 + n as u32,
     }
 }
-fn p2wpkh() -> String {
+fn p2wpkh() -> ScriptBytes {
     use bitcoin::hashes::Hash;
-    hex::encode(ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([9; 20])).as_bytes())
+    ScriptBytes {
+        program: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([9; 20]))
+            .into_bytes(),
+    }
 }
-fn p2tr() -> String {
-    hex::encode([&[0x51, 0x20][..], &[7; 32][..]].concat())
+fn p2tr() -> ScriptBytes {
+    ScriptBytes {
+        program: [&[0x51, 0x20][..], &[7; 32][..]].concat(),
+    }
 }
 fn admit(
     p: &Policy,
     reserve: &[Input],
-    script: &str,
+    script: &ScriptBytes,
     amount: u64,
     max_fee: u64,
 ) -> std::result::Result<(), Refusal> {
@@ -61,7 +68,7 @@ fn admit(
     // refused would have been set aside by one.
     let request = Payment {
         id: 1,
-        script: script.into(),
+        script: script.clone(),
         amount,
         max_fee,
     };
@@ -216,5 +223,14 @@ fn a_reserve_that_can_pay_nothing_says_so() {
     // 2,380 is exactly the smallest withdrawal, its fee and the change kept.
     admit(&p, &[input(1, 2380)], &p2wpkh(), 1000, 380).unwrap();
     // A malformed script is an error, not a refusal.
-    assert!(admit_withdrawal(&p, &[input(1, 10_000)], "zz", 1000, 1000).is_err());
+    assert!(admit_withdrawal(
+        &p,
+        &[input(1, 10_000)],
+        &ScriptBytes {
+            program: vec![0xff]
+        },
+        1000,
+        1000
+    )
+    .is_err());
 }

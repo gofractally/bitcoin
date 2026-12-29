@@ -133,7 +133,7 @@ pub enum Need {
     /// What is the signed-in account's own.
     Mine,
     /// Whether each of these outputs (`<txid>:<index>`) is credited.
-    Credited(Vec<String>),
+    Credited(Vec<btcbridge::wire::CreditPoint>),
     /// This batch's Bitcoin transaction, whole, once two have signed.
     Payout(u32),
 }
@@ -261,7 +261,7 @@ struct Kept {
     user: String,
     reads: BTreeMap<Need, Read>,
     /// Whether an output is credited, as far as it was read or said.
-    credited: BTreeMap<String, bool>,
+    credited: BTreeMap<btcbridge::wire::CreditPoint, bool>,
     /// How many times each was said to need reading: everything, and what
     /// is the account's own.
     all: u64,
@@ -376,11 +376,6 @@ pub fn can_cancel(state: u8) -> bool {
     )
 }
 
-/// An output as the bridge is asked about it, and as an event names it.
-pub fn outpoint(txid: &str, vout: u32) -> String {
-    format!("{}:{vout}", txid.to_ascii_lowercase())
-}
-
 /// ONE EVENT OF THE SERVICE, as a subscriber is sent it (its type bits and
 /// its data), of `block`, for the signed-in `user`: put into what is kept
 /// with no read. Whether anything a query may select changed.
@@ -492,7 +487,7 @@ pub fn took(user: &str, block: u32, type_bits: u64, data: &[u8]) -> bool {
             BridgeUi::Credited {
                 owner, txid, vout, ..
             } if own(owner) => {
-                let changed = k.credited.insert(outpoint(txid.as_str(), vout), true) != Some(true);
+                let changed = k.credited.insert(btcbridge::wire::CreditPoint {txid, vout}, true) != Some(true);
                 if unsaid {
                     k.mine += 1;
                 }
@@ -568,6 +563,7 @@ pub fn took(user: &str, block: u32, type_bits: u64, data: &[u8]) -> bool {
                 signed,
                 txid,
             } => {
+                let txid = hex::encode(txid);
                 // The batch's transaction as it was read, where it was
                 // read before this block: it may be whole now, or (a
                 // raised fee) another. Read again by who selects it.
@@ -575,7 +571,7 @@ pub fn took(user: &str, block: u32, type_bits: u64, data: &[u8]) -> bool {
                     .reads
                     .get(&Need::Payout(batch))
                     .filter(|read| read.block < block)
-                    .map(|read| read.value.clone());
+                    .map(|read| &read.value);
                 let whole = match (was, signed) {
                     (None, _) => false,
                     // (Not whole before two have signed; and once whole, a
@@ -589,7 +585,7 @@ pub fn took(user: &str, block: u32, type_bits: u64, data: &[u8]) -> bool {
                     for w in mine.withdrawals.iter_mut().filter(|w| w.batch == batch) {
                         changed |= std::mem::replace(&mut w.signed, signed) != signed;
                         if w.txid != txid.as_str() {
-                            w.txid = txid.as_str().to_string();
+                            w.txid.clone_from(&txid);
                             changed = true;
                         }
                     }
@@ -732,7 +728,8 @@ pub fn satoshis(amount: &str) -> Option<u64> {
     {
         return None;
     }
-    let part: u64 = format!("{part:0<8}").parse().ok()?;
+    let part = part.bytes().fold(0u64, |n, b| n * 10 + u64::from(b - b'0'))
+        * 10u64.pow(8 - part.len() as u32);
     whole
         .parse::<u64>()
         .ok()?
@@ -1147,16 +1144,9 @@ impl Root {
 
 /// An output as a view names it (`<txid>:<index>`, the id as Bitcoin
 /// shows it), as the bridge is asked about it.
-pub fn outpoint_asked(text: &str) -> std::result::Result<String, String> {
-    text.split_once(':')
-        .filter(|(txid, vout)| {
-            txid.len() == 64
-                && txid.bytes().all(|b| b.is_ascii_hexdigit())
-                && !vout.is_empty()
-                && vout.len() <= 10
-                && vout.bytes().all(|b| b.is_ascii_digit())
-        })
-        .and_then(|(txid, vout)| Some(outpoint(txid, vout.parse().ok()?)))
+pub fn outpoint_asked(text: &str) -> std::result::Result<btcbridge::wire::CreditPoint, String> {
+    use psio::json::TextForm;
+    btcbridge::wire::CreditPoint::from_text(text)
         .ok_or_else(|| "an output is <txid>:<index>".to_string())
 }
 
@@ -1271,7 +1261,7 @@ impl Root {
         let asked = outpoints
             .iter()
             .map(|text| outpoint_asked(text))
-            .collect::<std::result::Result<Vec<String>, String>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let known = KEPT.with(|kept| {
             let k = kept.borrow();
             asked
@@ -1279,11 +1269,11 @@ impl Root {
                 .map(|outpoint| k.credited.get(outpoint).copied())
                 .collect::<Vec<Option<bool>>>()
         });
-        let mut missing: Vec<String> = asked
+        let mut missing: Vec<_> = asked
             .iter()
             .zip(&known)
             .filter(|(_, known)| known.is_none())
-            .map(|(outpoint, _)| outpoint.clone())
+            .map(|(outpoint, _)| *outpoint)
             .collect();
         if missing.is_empty() {
             return Ok(Some(known.into_iter().flatten().collect()));
@@ -1412,7 +1402,7 @@ pub async fn evaluate(query: &[u8]) -> Result<Live> {
                     (Need::Credited(outpoints), Ok(Value::Credited(credited))) => {
                         for (outpoint, credited) in outpoints.iter().zip(credited) {
                             // (An event may have said it meanwhile.)
-                            let known = k.credited.entry(outpoint.clone()).or_insert(false);
+                            let known = k.credited.entry(*outpoint).or_insert(false);
                             *known |= credited;
                         }
                     }
