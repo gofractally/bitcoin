@@ -7,7 +7,7 @@ fn createKeys() {}
 
 /// @action init
 /// @brief Initialize the bridge once after the custody providers have supplied their keys. Checks the Bitcoin network and custody policy.
-/// @param policy_json JSON custody policy including network, provider keys, limits and transaction fees.
+/// @param policy Typed custody policy including network, provider keys, limits, transaction fees and reporting window.
 /// @param treasury Account receiving the treasury portion of bridge fees.
 /// @auth Only the btc service account may perform this action.
 /// @return Token number created for the Bitcoin bridge.

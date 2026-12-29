@@ -7,6 +7,12 @@ The authoritative interface is the schema embedded in the compiled service. The 
 | @btc | [btc.rs](btc.rs) | `btc.json` and `btc.docs.json` |
 | @btc+1 | [btc-rpc.rs](btc-rpc.rs) | `btc-rpc.json` and `btc-rpc.docs.json` |
 
+## Custody records
+
+`btc::init` takes a typed `policy` record. Specify every field, including `report_blocks` (normally 1,000). The configuration and each revision carry the PSSZ policy. A revision also carries the typed plan. Its 32-byte policy identifier is SHA-256 of the policy's PSSZ bytes, including the reporting window.
+
+Use a fresh deployment. The old string arguments, rows and policy identifiers are incompatible. The public explorer keeps its HTTP response format, with text encoding at the response boundary only.
+
 ## Queries
 
 * [btcbridge-query](../rust/btcbridge-query/query.graphql)

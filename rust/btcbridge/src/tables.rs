@@ -28,7 +28,7 @@ pub mod tables {
         psio::Serde,
     )]
     pub struct Config {
-        pub policy: String,
+        pub policy: btc::Policy,
         pub token: u32,
         pub treasury: AccountNumber,
         pub next_address: u32,
@@ -267,8 +267,8 @@ pub mod tables {
     pub struct Revision {
         pub batch: u32,
         pub revision: u32,
-        pub plan: String,
-        pub policy: String,
+        pub plan: btc::Plan,
+        pub policy: btc::Policy,
         pub authorized_block: u32,
         pub created: u64,
         pub raw: String,

@@ -8,8 +8,7 @@
 //! there it is answered as BEING CLEANED UP ([`being_cleaned`]).
 use btcbridge::*;
 use psibase::*;
-use serde::Serialize;
-use serde_json::{json, Value};
+use psio::{json::JsonText, to_json};
 use std::collections::BTreeMap;
 fn decode(value: &str) -> Result<String, String> {
     let bytes = value.as_bytes();
@@ -75,11 +74,31 @@ fn height_cursor(value: &str) -> Result<(u32, String), String> {
 fn cursor(height: u32, id: &str) -> String {
     format!("{}-{}", height, id.replace(':', "-"))
 }
-fn page<T: Serialize>(mut rows: Vec<T>, limit: usize, next: impl FnOnce(&T) -> String) -> Value {
+// Public explorer HTTP is the sole text boundary. Build typed answers from
+// the stored rows, then encode each answer once, just before sending it.
+#[derive(psio::JsonText)]
+struct Page<T: JsonText> {
+    rows: Vec<T>,
+    next: Option<String>,
+}
+
+#[derive(psio::JsonText)]
+struct OutputRow {
+    utxo: Utxo,
+    address: Option<DepositAddress>,
+}
+
+#[derive(psio::JsonText)]
+struct WithdrawalRow {
+    withdrawal: Withdrawal,
+    batch: Option<BatchSummary>,
+}
+
+fn page<T: JsonText>(mut rows: Vec<T>, limit: usize, next: impl FnOnce(&T) -> String) -> String {
     let more = rows.len() > limit;
     rows.truncate(limit);
     let next = if more { rows.last().map(next) } else { None };
-    json!({"rows":rows,"next":next})
+    to_json(&Page { rows, next })
 }
 /// The cursor of a page of `/explorer/retired`: `<finished>-<number>`, when the last request
 /// of the page before finished (seconds since 1970) and its number. A time of 0 is an open
@@ -97,20 +116,68 @@ fn finished_cursor(value: &str) -> Result<(u64, u64), String> {
 /// one state a request is paid from; the row's own `status` is 3 or 2), why (`reason`:
 /// "cancelled" or "paid") and when (`retired`, the row's `finished`). The row's other members
 /// are there as they are: `finished`, `cancelled_from`, and of a paid one `txid` and `paid_fee`.
-fn retired_request(r: &Withdrawal) -> Value {
-    let paid = r.status == ui::status::PAID;
-    let mut request = json!(r);
-    request["status"] = if paid {
-        json!(ui::status::IN_BATCH)
-    } else {
-        json!(r.cancelled_from)
-    };
-    request["reason"] = json!(if paid { "paid" } else { "cancelled" });
-    request["retired"] = json!(r.finished);
-    request
+#[derive(psio::JsonText)]
+struct RetiredRequest {
+    id: u64,
+    owner: AccountNumber,
+    address: String,
+    script: String,
+    amount: u64,
+    max_fee: u64,
+    service_fee: u64,
+    created: u64,
+    status: Option<u8>,
+    batch: u32,
+    paid_fee: u64,
+    txid: String,
+    finished: u64,
+    cancelled_from: Option<u8>,
+    reason: String,
+    retired: u64,
 }
-fn revision_summary(r: &Revision) -> Value {
-    let plan: btcbridge_core::Plan = serde_json::from_str(&r.plan).unwrap();
+fn retired_request(r: Withdrawal) -> RetiredRequest {
+    let paid = r.status == ui::status::PAID;
+    RetiredRequest {
+        id: r.id,
+        owner: r.owner,
+        address: r.address,
+        script: r.script,
+        amount: r.amount,
+        max_fee: r.max_fee,
+        service_fee: r.service_fee,
+        created: r.created,
+        status: if paid {
+            Some(ui::status::IN_BATCH)
+        } else {
+            r.cancelled_from
+        },
+        batch: r.batch,
+        paid_fee: r.paid_fee,
+        txid: r.txid,
+        finished: r.finished,
+        cancelled_from: r.cancelled_from,
+        reason: if paid { "paid" } else { "cancelled" }.into(),
+        retired: r.finished,
+    }
+}
+#[derive(psio::JsonText)]
+struct RevisionSummary {
+    published_signers: Vec<u8>,
+    batch: u32,
+    revision: u32,
+    txid: String,
+    fee: u64,
+    change: u64,
+    input_count: u32,
+    output_count: u32,
+    fee_rate: u64,
+    gathered: Vec<u8>,
+    ready: bool,
+    created: u64,
+    authorized_block: u32,
+}
+fn revision_summary(r: &Revision) -> RevisionSummary {
+    let plan = &r.plan;
     let gathered: Vec<_> = (0..3u8)
         .filter(|s| {
             SignatureTable::read()
@@ -131,12 +198,24 @@ fn revision_summary(r: &Revision) -> Value {
             published[link.signer as usize] += 1;
         }
     }
-    let published_signers: Vec<_> = (0..3)
-        .filter(|i| published[*i] == plan.inputs.len() && !plan.inputs.is_empty())
+    let published_signers: Vec<_> = (0..3u8)
+        .filter(|i| published[*i as usize] == plan.inputs.len() && !plan.inputs.is_empty())
         .collect();
-    json!({"published_signers":published_signers,"batch":r.batch,"revision":r.revision,"txid":plan.txid,"fee":plan.fee,"change":plan.change,
-        "input_count":plan.inputs.len(),"output_count":plan.payments.len()+1,"fee_rate":serde_json::from_str::<Value>(&r.policy).unwrap()["fee_rate"],
-        "gathered":gathered,"ready":!r.raw.is_empty(),"created":r.created,"authorized_block":r.authorized_block})
+    RevisionSummary {
+        published_signers,
+        batch: r.batch,
+        revision: r.revision,
+        txid: plan.txid.clone(),
+        fee: plan.fee,
+        change: plan.change,
+        input_count: plan.inputs.len() as u32,
+        output_count: (plan.payments.len() + 1) as u32,
+        fee_rate: r.policy.fee_rate,
+        gathered,
+        ready: !r.raw.is_empty(),
+        created: r.created,
+        authorized_block: r.authorized_block,
+    }
 }
 fn displayed_revision(batch: &Batch) -> u32 {
     if batch.status == 1 {
@@ -171,43 +250,122 @@ fn being_cleaned(b: &Batch, kept_from: u64) -> bool {
 /// The words are for the day that is broken: the read then fails saying so, not with a bare trap.
 const NO_REVISION: &str = "A batch that is not being cleaned up has no row for its revision";
 /// A batch that is being cleaned up, as the detail and the lists answer it.
-fn cleaned(b: &Batch) -> Value {
-    json!({"batch":b,"cleaning":true})
+#[derive(psio::JsonText)]
+struct Cleaning {
+    batch: Batch,
+    cleaning: bool,
 }
-fn batch_summary(b: &Batch, kept_from: u64) -> Value {
-    if being_cleaned(b, kept_from) {
-        return cleaned(b);
+#[derive(psio::JsonText)]
+struct RevisionItem {
+    revision: u32,
+    txid: String,
+    ready: bool,
+}
+#[derive(psio::JsonText)]
+struct ActiveBatch {
+    batch: Batch,
+    transaction: RevisionSummary,
+    revisions: Vec<RevisionItem>,
+}
+// The public API has two object shapes. A batch being cleaned must omit
+// transaction and revisions entirely, since those rows may already be gone.
+enum BatchSummary {
+    Clean(Cleaning),
+    Active(ActiveBatch),
+}
+impl JsonText for BatchSummary {
+    fn write_json(&self, w: &mut psio::json::Writer) -> Result<(), psio::json::JsonTextError> {
+        match self {
+            Self::Clean(c) => c.write_json(w),
+            Self::Active(b) => b.write_json(w),
+        }
+    }
+    fn read_json(r: &mut psio::json::Reader<'_>) -> Result<Self, psio::json::JsonTextError> {
+        Err(r.err("An explorer response is output only"))
+    }
+}
+fn batch_summary(b: Batch, kept_from: u64) -> BatchSummary {
+    if being_cleaned(&b, kept_from) {
+        return BatchSummary::Clean(Cleaning {
+            batch: b,
+            cleaning: true,
+        });
     }
     let transaction = revision_summary(
         &RevisionTable::read()
             .get_index_pk()
-            .get(&(b.id, displayed_revision(b)))
+            .get(&(b.id, displayed_revision(&b)))
             .expect(NO_REVISION),
     );
     let revisions: Vec<_> = (0..=b.current_revision)
         .filter_map(|n| RevisionTable::read().get_index_pk().get(&(b.id, n)))
-        .map(|r| {
-            let plan: btcbridge_core::Plan = serde_json::from_str(&r.plan).unwrap();
-            json!({"revision":r.revision,"txid":plan.txid,"ready":!r.raw.is_empty()})
+        .map(|r| RevisionItem {
+            revision: r.revision,
+            txid: r.plan.txid,
+            ready: !r.raw.is_empty(),
         })
         .collect();
-    json!({"batch":b,"transaction":transaction,"revisions":revisions})
+    BatchSummary::Active(ActiveBatch {
+        batch: b,
+        transaction,
+        revisions,
+    })
 }
-fn batch_detail(id: u32) -> Result<Value, String> {
+
+#[derive(psio::JsonText)]
+struct Provider {
+    signer: u8,
+    provider: AccountNumber,
+    requested: u32,
+    signed: u32,
+    total: u32,
+    gathered: bool,
+}
+#[derive(psio::JsonText)]
+struct Proof {
+    signer: u8,
+    request: u64,
+    published: bool,
+    hash: Option<String>,
+}
+#[derive(psio::JsonText)]
+struct InputDetail {
+    input: btcbridge_core::Input,
+    signatures: Vec<Proof>,
+    utxo: Option<Utxo>,
+}
+#[derive(psio::JsonText)]
+struct BatchDetail {
+    batch: Batch,
+    transaction: RevisionSummary,
+    raw: String,
+    unsigned: String,
+    providers: Vec<Provider>,
+    inputs: Vec<InputDetail>,
+    withdrawals: Vec<Withdrawal>,
+    revisions: Vec<RevisionSummary>,
+    required: u8,
+    available: u8,
+}
+fn batch_detail(id: u32) -> Result<String, String> {
     // "Unknown batch": no batch has this number, or its own row was cleaned up, its last.
     let b = BatchTable::read()
         .get_index_pk()
         .get(&id)
         .ok_or("Unknown batch")?;
     if being_cleaned(&b, kept_from()) {
-        return Ok(cleaned(&b));
+        return Ok(to_json(&Cleaning {
+            batch: b,
+            cleaning: true,
+        }));
     }
     let active_revision = displayed_revision(&b);
     let revision = RevisionTable::read()
         .get_index_pk()
         .get(&(id, active_revision))
         .expect(NO_REVISION);
-    let plan: btcbridge_core::Plan = serde_json::from_str(&revision.plan).unwrap();
+    let transaction = revision_summary(&revision);
+    let plan = revision.plan;
     let links: Vec<_> = SigningLinkTable::read()
         .get_index_pk()
         .range((id, active_revision, 0, 0)..=(id, active_revision, 2, u32::MAX))
@@ -216,19 +374,57 @@ fn batch_detail(id: u32) -> Result<Value, String> {
         .iter()
         .filter_map(|l| signing::Wrapper::call().findRequest(l.request))
         .collect();
-    let providers:Vec<_>=CustodyKeyTable::read().get_index_pk().iter().map(|key| {
-        let signer_links:Vec<_>=links.iter().filter(|l|l.signer==key.signer).collect();
-        let signed=signer_links.iter().filter(|l|requests.iter().any(|r|r.id==l.request&&!r.signature.is_empty())).count();
-        json!({"signer":key.signer,"provider":key.provider,"requested":signer_links.len(),"signed":signed,"total":plan.inputs.len(),
-            "gathered":SignatureTable::read().get_index_pk().get(&(id,active_revision,key.signer)).is_some()})
-    }).collect();
-    let inputs:Vec<_>=plan.inputs.iter().enumerate().map(|(n,i)| {
-        let proofs:Vec<_>=links.iter().filter(|l|l.input==n as u32).map(|l| {
-            let r=requests.iter().find(|r|r.id==l.request);
-            json!({"signer":l.signer,"request":l.request,"published":r.map(|r|!r.signature.is_empty()).unwrap_or(false),"hash":r.map(|r|&r.hash)})
-        }).collect();
-        json!({"input":i,"signatures":proofs,"utxo":UtxoTable::read().get_index_pk().get(&i.id())})
-    }).collect();
+    let providers: Vec<_> = CustodyKeyTable::read()
+        .get_index_pk()
+        .iter()
+        .map(|key| {
+            let signer_links: Vec<_> = links.iter().filter(|l| l.signer == key.signer).collect();
+            let signed = signer_links
+                .iter()
+                .filter(|l| {
+                    requests
+                        .iter()
+                        .any(|r| r.id == l.request && !r.signature.is_empty())
+                })
+                .count();
+            Provider {
+                signer: key.signer,
+                provider: key.provider,
+                requested: signer_links.len() as u32,
+                signed: signed as u32,
+                total: plan.inputs.len() as u32,
+                gathered: SignatureTable::read()
+                    .get_index_pk()
+                    .get(&(id, active_revision, key.signer))
+                    .is_some(),
+            }
+        })
+        .collect();
+    let inputs: Vec<_> = plan
+        .inputs
+        .into_iter()
+        .enumerate()
+        .map(|(n, i)| {
+            let proofs: Vec<_> = links
+                .iter()
+                .filter(|l| l.input == n as u32)
+                .map(|l| {
+                    let r = requests.iter().find(|r| r.id == l.request);
+                    Proof {
+                        signer: l.signer,
+                        request: l.request,
+                        published: r.is_some_and(|r| !r.signature.is_empty()),
+                        hash: r.map(|r| r.hash.clone()),
+                    }
+                })
+                .collect();
+            InputDetail {
+                utxo: UtxoTable::read().get_index_pk().get(&i.id()),
+                input: i,
+                signatures: proofs,
+            }
+        })
+        .collect();
     let revisions: Vec<_> = (0..=b.current_revision)
         .filter_map(|n| RevisionTable::read().get_index_pk().get(&(id, n)))
         .map(|r| revision_summary(&r))
@@ -238,16 +434,24 @@ fn batch_detail(id: u32) -> Result<Value, String> {
         .iter()
         .filter_map(|id| RequestTable::read().get_index_pk().get(id))
         .collect();
-    Ok(
-        json!({"batch":b,"transaction":revision_summary(&revision),"raw":revision.raw,"unsigned":plan.unsigned,"providers":providers,"inputs":inputs,
-        "withdrawals":withdrawals,"revisions":revisions,"required":2,"available":3}),
-    )
+    Ok(to_json(&BatchDetail {
+        batch: b,
+        transaction,
+        raw: revision.raw,
+        unsigned: plan.unsigned,
+        providers,
+        inputs,
+        withdrawals,
+        revisions,
+        required: 2,
+        available: 3,
+    }))
 }
 pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
     if !path.starts_with("/explorer/") && path != "/deposit-address" {
         return None;
     }
-    let result = (|| -> Result<Value, String> {
+    let result = (|| -> Result<String, String> {
         let q = parameters(query)?;
         let limit = q
             .get("limit")
@@ -267,14 +471,14 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
             "/deposit-address" => {
                 let script = q.get("script").ok_or("Missing output script")?;
                 if script.len() != 68 || !script.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Ok(Value::Null);
+                    return Ok(to_json(&None::<DepositAddress>));
                 }
                 let row = ScriptTable::read()
                     .get_index_pk()
                     .get(&script.to_lowercase())
                     .filter(|s| s.branch == 0)
                     .and_then(|s| AddressTable::read().get_index_pk().get(&s.index));
-                Ok(json!(row))
+                Ok(to_json(&row))
             }
             "/explorer/utxos" => {
                 let status = q.get("status").map(String::as_str).unwrap_or("all");
@@ -327,25 +531,27 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
                         } else {
                             None
                         };
-                        json!({"utxo":u,"address":address})
+                        OutputRow { utxo: u, address }
                     })
                     .collect();
-                Ok(json!({"rows":rows,"next":next}))
+                Ok(to_json(&Page { rows, next }))
             }
             // A credited deposit's receipt: its row. `null`: never credited, or credited more than
             // 548 days ago and cleaned up since. (Whether an output was ever credited is its
             // `UtxoTable` row's to say, which is never removed: `/outpoint`, `/explorer/utxos`.)
-            "/explorer/deposit" => Ok(json!(DepositTable::read()
-                .get_index_pk()
-                .get(&key_cursor(q.get("outpoint").ok_or("Missing outpoint")?)?))),
+            "/explorer/deposit" => {
+                Ok(to_json(&DepositTable::read().get_index_pk().get(
+                    &key_cursor(q.get("outpoint").ok_or("Missing outpoint")?)?,
+                )))
+            }
             "/explorer/transaction" => {
                 let txid = q.get("txid").ok_or("Missing transaction ID")?;
                 if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err("Invalid transaction ID".into());
                 }
-                Ok(json!(TxTable::read()
-                    .get_index_pk()
-                    .get(&txid.to_lowercase())))
+                Ok(to_json(
+                    &TxTable::read().get_index_pk().get(&txid.to_lowercase()),
+                ))
             }
             // Credited deposits' receipts, newest first by the height of the Bitcoin block the
             // deposit is in (then by output id), all or one account's. The cursor is the last
@@ -406,12 +612,13 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
                 };
                 let more = rows.len() > limit;
                 rows.truncate(limit);
-                Ok(json!({
-                    "rows": rows.iter().map(retired_request).collect::<Vec<_>>(),
-                    "next": rows
-                        .last()
-                        .filter(|_| more)
-                        .map(|r| format!("{}-{}", r.finished, r.id)),
+                let next = rows
+                    .last()
+                    .filter(|_| more)
+                    .map(|r| format!("{}-{}", r.finished, r.id));
+                Ok(to_json(&Page {
+                    rows: rows.into_iter().map(retired_request).collect(),
+                    next,
                 }))
             }
             "/explorer/withdrawals" => {
@@ -452,14 +659,17 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
                             BatchTable::read()
                                 .get_index_pk()
                                 .get(&w.batch)
-                                .map(|b| batch_summary(&b, kept_from))
+                                .map(|b| batch_summary(b, kept_from))
                         } else {
                             None
                         };
-                        json!({"withdrawal":w,"batch":batch})
+                        WithdrawalRow {
+                            withdrawal: w,
+                            batch,
+                        }
                     })
                     .collect();
-                Ok(json!({"rows":rows,"next":next}))
+                Ok(to_json(&Page { rows, next }))
             }
             "/explorer/batches" => {
                 if limit > 10 {
@@ -497,9 +707,14 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
                     None
                 };
                 let kept_from = kept_from();
-                Ok(
-                    json!({"rows":rows.iter().take(limit).map(|b| batch_summary(b, kept_from)).collect::<Vec<_>>(),"next":next}),
-                )
+                Ok(to_json(&Page {
+                    rows: rows
+                        .into_iter()
+                        .take(limit)
+                        .map(|b| batch_summary(b, kept_from))
+                        .collect(),
+                    next,
+                }))
             }
             "/explorer/batch" => batch_detail(
                 q.get("id")
@@ -535,12 +750,12 @@ pub fn serve(path: &str, query: &str) -> Option<HttpReply> {
     })();
     let (status, body) = match result {
         Ok(v) => (200, v),
-        Err(error) => (400, json!({"error":error})),
+        Err(error) => (400, to_json(&crate::ErrorBody { error })),
     };
     Some(HttpReply {
         status,
         contentType: "application/json".into(),
-        body: body.to_string().into_bytes().into(),
+        body: body.into_bytes().into(),
         headers: vec![HttpHeader {
             name: "Cache-Control".into(),
             value: "no-store".into(),

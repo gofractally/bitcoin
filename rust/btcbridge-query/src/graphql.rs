@@ -43,11 +43,7 @@ fn planned_txid(batch: u32, revision: u32) -> Option<String> {
     let r = RevisionTable::read()
         .get_index_pk()
         .get(&(batch, revision))?;
-    serde_json::from_str::<serde_json::Value>(&r.plan)
-        .ok()?
-        .get("txid")?
-        .as_str()
-        .map(str::to_string)
+    Some(r.plan.txid)
 }
 
 /// The bridge and the Bitcoin relay it reads.
@@ -133,8 +129,7 @@ impl Query {
         let Some(config) = ConfigTable::read().get_index_pk().get(&()) else {
             return Bridge::default();
         };
-        let policy: serde_json::Value = serde_json::from_str(&config.policy).unwrap_or_default();
-        let sats = |name: &str| policy.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
+        let policy = config.policy;
         let (fee, next_fee_bps, next_fee_at) = btcbridge::deposit_fee_said(btcbridge::now());
         let relay = btcrelay::Wrapper::call().findState();
         let tip = relay
@@ -149,11 +144,7 @@ impl Query {
             .unwrap_or(0);
         Bridge {
             ready: true,
-            network: policy
-                .get("network")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
+            network: policy.network,
             token: config.token,
             paused: config.paused,
             reason: config.reason,
@@ -161,9 +152,9 @@ impl Query {
             relay_height: relay.as_ref().map_or(0, |r| r.height),
             relay_time,
             relay_paused: relay.as_ref().is_some_and(|r| r.paused),
-            min_deposit: sats("min_deposit"),
-            min_withdrawal: sats("min_withdrawal"),
-            service_fee: sats("service_fee"),
+            min_deposit: policy.min_deposit,
+            min_withdrawal: policy.min_withdrawal,
+            service_fee: policy.service_fee,
             deposit_fee_bps: fee as u32,
             next_fee_bps: next_fee_bps as u32,
             next_fee_at,

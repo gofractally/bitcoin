@@ -2831,10 +2831,7 @@ fn inputs_of(chain: &Chain, batch: u32, rev: u32) -> usize {
         .get_index_pk()
         .get(&(batch, rev))
         .expect("the revision");
-    serde_json::from_str::<btc::Plan>(&revision.plan)
-        .unwrap()
-        .inputs
-        .len()
+    revision.plan.inputs.len()
 }
 /// The first `signers` of the three sign `batch`'s revision `rev`, whose
 /// links were asked for: each publishes its signature of every input, as its
@@ -3089,7 +3086,7 @@ fn the_worst_complete_removes_96_rows_the_heaviest_a_batch_has_and_its_cost_is_h
         .open::<_, RevisionTable>()
         .get_index_pk()
         .range((old, 0)..=(old, u32::MAX))
-        .map(|r| r.plan.len() + r.policy.len() + r.raw.len())
+        .map(|r| psio::to_pssz(&r.plan).len() + psio::to_pssz(&r.policy).len() + r.raw.len())
         .min()
         .unwrap();
     let signature_rows: Vec<usize> = chain

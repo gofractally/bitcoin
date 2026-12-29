@@ -1,3 +1,7 @@
+#[derive(psio::JsonText)]
+struct ErrorBody {
+    error: String,
+}
 mod explorer;
 mod graphql;
 #[psibase::service(name = "btc+1", query = "Query")]
@@ -6,7 +10,19 @@ pub mod service {
     use crate::graphql::Query;
     use btcbridge::{AddressTable, UtxoTable};
     use psibase::*;
-    use serde_json::{json, Value};
+    #[derive(psio::JsonText)]
+    struct Addresses {
+        addresses: Vec<btcbridge::DepositAddress>,
+        next: Option<u32>,
+    }
+    fn bad_request(error: &str) -> Option<HttpReply> {
+        reply(
+            400,
+            crate::ErrorBody {
+                error: error.into(),
+            },
+        )
+    }
     // Another service's rows are not this one's to open: the relay and the
     // signing service are ASKED (their find* actions), and so is the ledger.
     fn parameter<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -15,11 +31,11 @@ pub mod service {
             (k == key).then_some(v)
         })
     }
-    fn reply(status: u16, body: Value) -> Option<HttpReply> {
+    fn reply(status: u16, body: impl psio::json::JsonText) -> Option<HttpReply> {
         Some(HttpReply {
             status,
             contentType: "application/json".into(),
-            body: body.to_string().into_bytes().into(),
+            body: psio::to_json(&body).into_bytes().into(),
             headers: vec![HttpHeader {
                 name: "Cache-Control".into(),
                 value: "no-store".into(),
@@ -77,46 +93,50 @@ pub mod service {
             if path == "/header" {
                 let height = parameter(query, "height").and_then(|v| v.parse::<u32>().ok());
                 let row = height.and_then(|h| btcrelay::Wrapper::call().findAt(h));
-                return reply(200, json!(row));
+                return reply(200, row);
             }
             if path == "/outpoint" {
                 let Some(txid) = parameter(query, "txid") else {
-                    return reply(400, json!({"error":"Missing txid"}));
+                    return bad_request("Missing txid");
                 };
                 let Some(vout) = parameter(query, "vout").and_then(|v| v.parse::<u32>().ok())
                 else {
-                    return reply(400, json!({"error":"Invalid vout"}));
+                    return bad_request("Invalid vout");
                 };
                 if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return reply(400, json!({"error":"Invalid txid"}));
+                    return bad_request("Invalid txid");
                 }
                 return reply(
                     200,
-                    json!(UtxoTable::read().get_index_pk().get(&format!(
+                    UtxoTable::read().get_index_pk().get(&format!(
                         "{}:{:08x}",
                         txid.to_lowercase(),
                         vout
-                    ))),
+                    )),
                 );
             }
             if path == "/addresses" {
                 let after = parameter(query, "after").unwrap_or("0").parse::<u32>();
                 let limit = parameter(query, "limit").unwrap_or("200").parse::<usize>();
                 let (Ok(after), Ok(limit)) = (after, limit) else {
-                    return reply(400, json!({"error":"Invalid cursor"}));
+                    return bad_request("Invalid cursor");
                 };
                 if !(1..=200).contains(&limit) {
-                    return reply(400, json!({"error":"Page size limit"}));
+                    return bad_request("Page size limit");
                 }
-                let rows: Vec<_> = AddressTable::read()
+                let mut rows: Vec<_> = AddressTable::read()
                     .get_index_pk()
                     .range(after..)
                     .take(limit + 1)
                     .collect();
                 let next = rows.get(limit).map(|r| r.index);
+                rows.truncate(limit);
                 return reply(
                     200,
-                    json!({"addresses":rows.iter().take(limit).collect::<Vec<_>>(),"next":next}),
+                    Addresses {
+                        addresses: rows,
+                        next,
+                    },
                 );
             }
         }

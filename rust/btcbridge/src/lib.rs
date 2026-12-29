@@ -222,7 +222,7 @@ fn said<const N: usize>(text: &str) -> psio::pssz::BoundedString<N> {
 }
 /// Says the bridge's terms as they are now, to everybody.
 fn say_terms(c: &Config) {
-    let p = policy(c);
+    let p = &c.policy;
     let (fee, next_fee_bps, next_fee_at) = deposit_fee_said(now());
     BridgeUi::Terms {
         token: c.token,
@@ -280,9 +280,6 @@ pub fn config() -> Config {
         .get_index_pk()
         .get(&())
         .expect("Bridge not initialized")
-}
-pub fn policy(c: &Config) -> btc::Policy {
-    serde_json::from_str(&c.policy).expect("Stored custody policy")
 }
 pub fn deposit_fees(at: u64) -> FeeTerms {
     let Some(p) = DepositFeesTable::read().get_index_pk().get(&()) else {
@@ -395,8 +392,8 @@ fn store_revision(c: &Config, batch: u32, rev: u32, plan: &btc::Plan, p: &btc::P
         .put(&Revision {
             batch,
             revision: rev,
-            plan: serde_json::to_string(plan).unwrap(),
-            policy: serde_json::to_string(p).unwrap(),
+            plan: plan.clone(),
+            policy: p.clone(),
             authorized_block: block,
             created: now(),
             raw: String::new(),
@@ -606,7 +603,7 @@ pub mod service {
             .collect()
     }
     #[action]
-    fn init(policy_json: String, treasury: AccountNumber) -> u32 {
+    fn init(policy: btc::Policy, treasury: AccountNumber) -> u32 {
         assert_eq!(
             get_sender(),
             Wrapper::SERVICE,
@@ -616,7 +613,7 @@ pub mod service {
             ConfigTable::read().get_index_pk().get(&()).is_none(),
             "Bridge already initialized"
         );
-        let p: btc::Policy = serde_json::from_str(&policy_json).expect("Invalid custody policy");
+        let p = policy;
         must(p.validate());
         for n in 0..3 {
             let custody = CustodyKeyTable::read()
@@ -664,7 +661,7 @@ pub mod service {
         t.describe(token, String::new(), DESCRIPTION.into(), String::new());
         t.nameKind(HELD.0, HELD_NAME.into());
         let config = Config {
-            policy: serde_json::to_string(&p).unwrap(),
+            policy: p,
             token,
             treasury,
             next_address: 0,
@@ -684,12 +681,12 @@ pub mod service {
     #[action]
     fn newAddress() -> DepositAddress {
         let mut c = live();
-        let p = policy(&c);
+        let p = &c.policy;
         let index = c.next_address;
         assert!(index < 1 << 31, "Deposit derivation exhausted");
         let owner = get_sender();
-        let address = must(btc::custody_address(&p, 0, index));
-        let script = btc::hex::encode(must(btc::custody_script(&p, 0, index)).as_bytes());
+        let address = must(btc::custody_address(p, 0, index));
+        let script = btc::hex::encode(must(btc::custody_script(p, 0, index)).as_bytes());
         assert!(
             ScriptTable::read().get_index_pk().get(&script).is_none(),
             "Custody script already assigned"
@@ -731,11 +728,11 @@ pub mod service {
         assert_eq!(get_sender(), Wrapper::SERVICE, "Bridge policy authority");
         let mut c = config();
         let p = must(btc::with_test_minimums(
-            &policy(&c),
+            &c.policy,
             min_deposit,
             min_withdrawal,
         ));
-        c.policy = serde_json::to_string(&p).unwrap();
+        c.policy = p;
         ConfigTable::read_write().put(&c).unwrap();
         say_terms(&c);
     }
@@ -745,8 +742,8 @@ pub mod service {
     fn setReportBlocks(report_blocks: u32) {
         assert_eq!(get_sender(), Wrapper::SERVICE, "Bridge policy authority");
         let mut c = config();
-        let p = must(btc::with_report_blocks(&policy(&c), report_blocks));
-        c.policy = serde_json::to_string(&p).unwrap();
+        let p = must(btc::with_report_blocks(&c.policy, report_blocks));
+        c.policy = p;
         ConfigTable::read_write().put(&c).unwrap();
     }
     /// Administration changes are announced a day before becoming effective.
@@ -792,12 +789,12 @@ pub mod service {
     #[action]
     fn deposit(raw: String, block: String, siblings: Vec<String>, position: u32, vout: u32) {
         let mut c = live();
-        let p = policy(&c);
+        let p = &c.policy;
         let (tx, h) = proof(&raw, &block, &siblings, position);
         // A deposit is reported before the relay's tip reaches its block plus the policy's
         // `report_blocks`.
         assert!(
-            btc::window_open(closed_frontier(&p), h.height),
+            btc::window_open(closed_frontier(p), h.height),
             "The reporting window of this deposit's block has closed"
         );
         let txid = tx.compute_txid().to_string();
@@ -920,7 +917,7 @@ pub mod service {
     #[action]
     fn withdraw(address: String, amount: u64, max_fee: u64) -> u64 {
         let mut c = live();
-        let p = policy(&c);
+        let p = &c.policy;
         let owner = get_sender();
         assert!(
             amount >= p.min_withdrawal && amount <= btc::bitcoin::Amount::MAX_MONEY.to_sat(),
@@ -930,7 +927,7 @@ pub mod service {
             max_fee > 0 && max_fee <= 10_000_000,
             "Withdrawal fee cap limit"
         );
-        let destination = must(btc::destination(&p, &address));
+        let destination = must(btc::destination(p, &address));
         let script = btc::hex::encode(destination.as_bytes());
         assert!(
             ScriptTable::read().get_index_pk().get(&script).is_none(),
@@ -946,7 +943,7 @@ pub mod service {
             .map(|u| u.input())
             .collect();
         if let Err(refusal) = must(btc::admit_withdrawal(
-            &p,
+            p,
             &candidates,
             &script,
             amount,
@@ -1059,7 +1056,7 @@ pub mod service {
     #[action]
     fn makeBatch() -> u32 {
         let mut c = live();
-        let p = policy(&c);
+        let p = &c.policy;
         assert!(
             BatchTable::read()
                 .get_index_by_status()
@@ -1084,7 +1081,7 @@ pub mod service {
             .take(32)
             .collect();
         for mut r in waiting {
-            if must(btc::fundable_alone(&p, id, &candidates, &r.payment())) {
+            if must(btc::fundable_alone(p, id, &candidates, &r.payment())) {
                 r.status = 0;
                 RequestTable::read_write().put(&r).unwrap();
                 say_request(&r);
@@ -1105,7 +1102,7 @@ pub mod service {
         // reserve (5), one whose fee allowance is too small is set aside (4), and the batch is
         // made from the others. Both are persisted even when no batch results.
         let payments: Vec<_> = requests.iter().map(|r| r.payment()).collect();
-        let choice = must(btc::choose_batch(&p, id, &candidates, &payments));
+        let choice = must(btc::choose_batch(p, id, &candidates, &payments));
         for r in &mut requests {
             if choice.unfunded.contains(&r.id) {
                 r.status = 5;
@@ -1162,7 +1159,7 @@ pub mod service {
         // signatures and signing links: they are a payment the bridge has still to see proven.
         // It becomes history when it is settled (`complete`), and not before.
         BatchTable::read_write().put(&batch).unwrap();
-        store_revision(&c, id, 0, &plan, &p);
+        store_revision(&c, id, 0, &plan, p);
         // (The transaction is fixed, and nobody has signed it yet: whoever
         // it pays knows its id from here on.)
         say_signed(&batch, 0, &plan.txid);
@@ -1184,14 +1181,14 @@ pub mod service {
             now() >= old.created + 300,
             "Wait five minutes before replacing fees"
         );
-        let mut p = policy(&c);
-        let old_policy: btc::Policy = serde_json::from_str(&old.policy).unwrap();
+        let mut p = c.policy.clone();
+        let old_policy = old.policy;
         assert!(
             fee_rate > old_policy.fee_rate && fee_rate <= p.max_fee_rate,
             "Replacement fee rate limit"
         );
         p.fee_rate = fee_rate;
-        let previous: btc::Plan = serde_json::from_str(&old.plan).unwrap();
+        let previous = old.plan;
         let plan = must(btc::build_plan(
             &p,
             batch,
@@ -1228,9 +1225,9 @@ pub mod service {
             current.commitNum >= r.authorized_block,
             "Batch authorization is not irreversible"
         );
-        let p: btc::Policy = serde_json::from_str(&r.policy).unwrap();
-        let plan: btc::Plan = serde_json::from_str(&r.plan).unwrap();
-        must(btc::verify_signatures(&p, &plan, signer, &signatures));
+        let p = &r.policy;
+        let plan = &r.plan;
+        must(btc::verify_signatures(p, plan, signer, &signatures));
         assert!(
             SignatureTable::read()
                 .get_index_pk()
@@ -1253,7 +1250,7 @@ pub mod service {
             .collect();
         say_signed(&b, responses.len() as u8, &plan.txid);
         if responses.len() >= 2 && r.raw.is_empty() {
-            r.raw = must(btc::finalize(&p, &plan, &responses));
+            r.raw = must(btc::finalize(p, plan, &responses));
             RevisionTable::read_write().put(&r).unwrap();
         }
     }
@@ -1274,9 +1271,9 @@ pub mod service {
             "Batch is complete or revision superseded"
         );
         let r = revision(batch, rev);
-        let p: btc::Policy = serde_json::from_str(&r.policy).unwrap();
-        let plan: btc::Plan = serde_json::from_str(&r.plan).unwrap();
-        must(btc::check_plan(&p, &plan));
+        let p = &r.policy;
+        let plan = &r.plan;
+        must(btc::check_plan(p, plan));
         let custody = CustodyKeyTable::read().get_index_pk().get(&signer).unwrap();
         let mut count = 0;
         for (n, input) in plan.inputs.iter().enumerate() {
@@ -1287,7 +1284,7 @@ pub mod service {
             {
                 continue;
             }
-            let digest = must(btc::sighash(&p, &plan, n));
+            let digest = must(btc::sighash(p, plan, n));
             let request = signing::Wrapper::call().requestHash(
                 custody.key,
                 vec![input.branch, input.index],
@@ -1312,7 +1309,7 @@ pub mod service {
     fn gather(batch: u32, rev: u32, signer: u8) {
         assert!(signer < 3, "Signer index");
         let r = revision(batch, rev);
-        let plan: btc::Plan = serde_json::from_str(&r.plan).unwrap();
+        let plan = &r.plan;
         let mut signatures = vec![];
         let custody = CustodyKeyTable::read().get_index_pk().get(&signer).unwrap();
         for (n, input) in plan.inputs.iter().enumerate() {
@@ -1354,10 +1351,10 @@ pub mod service {
         };
         assert_eq!(b.status, 0, "Batch already completed");
         let r = revision(b.id, reference.revision);
-        let plan: btc::Plan = serde_json::from_str(&r.plan).unwrap();
+        let plan = &r.plan;
         assert_eq!(txid, plan.txid, "Wrong withdrawal transaction");
-        let p: btc::Policy = serde_json::from_str(&r.policy).unwrap();
-        must(btc::check_plan(&p, &plan));
+        let p = &r.policy;
+        must(btc::check_plan(p, plan));
         for input in &plan.inputs {
             let mut u = UtxoTable::read().get_index_pk().get(&input.id()).unwrap();
             assert_eq!((u.status, u.batch), (1, b.id), "Reserved UTXO mismatch");

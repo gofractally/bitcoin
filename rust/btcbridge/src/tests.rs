@@ -225,10 +225,7 @@ fn world(chain: &Chain) -> Result<World, psibase::Error> {
 }
 fn set_up(chain: &Chain, world: &World) -> Result<u32, psibase::Error> {
     Wrapper::push_from(chain, APP)
-        .init(
-            serde_json::to_string(&world.policy).unwrap(),
-            world.treasury,
-        )
+        .init(world.policy.clone(), world.treasury)
         .get()
 }
 /// Alice's deposit of `value` satoshis: a transaction paying her deposit
@@ -257,7 +254,7 @@ fn the_bridge_is_set_up_once_by_its_own_account_on_the_keys_the_providers_publis
     chain: Chain,
 ) -> Result<(), Error> {
     let world = world(&chain)?;
-    let policy = serde_json::to_string(&world.policy).unwrap();
+    let policy = world.policy.clone();
 
     assert!(refused(
         Wrapper::push_from(&chain, world.alice)
@@ -270,7 +267,7 @@ fn the_bridge_is_set_up_once_by_its_own_account_on_the_keys_the_providers_publis
     other.xpubs.swap(0, 1);
     assert!(refused(
         Wrapper::push_from(&chain, APP)
-            .init(serde_json::to_string(&other).unwrap(), world.treasury)
+            .init(other, world.treasury)
             .get()
     )
     .contains("Policy differs from signing-service public key"));
@@ -952,15 +949,12 @@ fn every_change_a_page_shows_is_one_ui_event_to_whom_it_concerns(
         .get()?;
     // The batch's Bitcoin transaction is fixed from here on: its id is
     // said with it, to the accounts it pays, before anybody signed.
-    let plan: btc::Plan = serde_json::from_str(
-        &chain
-            .open::<_, RevisionTable>()
-            .get_index_pk()
-            .get(&(batch, 0))
-            .unwrap()
-            .plan,
-    )
-    .unwrap();
+    let plan = chain
+        .open::<_, RevisionTable>()
+        .get_index_pk()
+        .get(&(batch, 0))
+        .unwrap()
+        .plan;
     let signed_said = |signed| {
         (
             Some(vec![world.alice]),
