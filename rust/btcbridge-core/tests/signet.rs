@@ -35,11 +35,8 @@ fn policy(network: &str, kind: Network) -> Policy {
     let secp = Secp256k1::new();
     Policy {
         network: network.into(),
-        xpubs: (1..=3)
-            .map(|i| {
-                Xpub::from_priv(&secp, &Xpriv::new_master(kind, &[i; 32]).unwrap()).to_string()
-            })
-            .collect(),
+        xpubs: [1, 2, 3]
+            .map(|i| Xpub::from_priv(&secp, &Xpriv::new_master(kind, &[i; 32]).unwrap()).into()),
         fee_rate: 2,
         max_fee_rate: 100,
         service_fee: 100,
@@ -205,7 +202,10 @@ fn checkpoint_context_reaches_the_epoch_start_on_retargeting_networks() {
 fn signet_custody_addresses_and_destinations() {
     let p = policy("signet", Network::Signet);
     p.validate().unwrap();
-    assert!(p.xpubs.iter().all(|k| k.starts_with("tpub")));
+    assert!(p
+        .xpubs
+        .iter()
+        .all(|k| k.decode().unwrap().to_string().starts_with("tpub")));
     let address = custody_address(&p, 0, 7).unwrap();
     assert!(
         address.starts_with("tb1q") && address.len() == 62,

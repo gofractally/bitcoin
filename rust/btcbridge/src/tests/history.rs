@@ -110,7 +110,8 @@ fn paid(
 /// An address that is nothing of the bridge's: where a withdrawal goes.
 fn outside(world: &World) -> String {
     let key = btc::bitcoin::CompressedPublicKey(
-        Xpub::from_str(&world.policy.xpubs[2])
+        world.policy.xpubs[2]
+            .decode()
             .unwrap()
             .derive_pub(
                 &btc::bitcoin::secp256k1::Secp256k1::new(),
@@ -171,7 +172,10 @@ fn signed(chain: &Chain, world: &World, batch: u32, signers: &[u8]) -> Result<Tr
             )
             .unwrap();
             signing::Wrapper::push_from(chain, world.providers[*signer as usize])
-                .publishSig(link.request, signature)
+                .publishSig(
+                    link.request,
+                    signing_core::signature_bytes(&signature).unwrap(),
+                )
                 .get()?;
         }
         Wrapper::push_from(chain, world.publisher)
@@ -2863,7 +2867,10 @@ fn revision_signed(
                     &btc::hex::encode(asked.hash),
                 )
                 .unwrap();
-                signing::Wrapper::pack_from(provider).publishSig(link.request, signature)
+                signing::Wrapper::pack_from(provider).publishSig(
+                    link.request,
+                    signing_core::signature_bytes(&signature).unwrap(),
+                )
             })
             .collect::<Vec<_>>();
         assert_eq!(published.len(), HEAVY_INPUTS as usize);
@@ -2987,9 +2994,8 @@ fn heavy_batches(
 /// step, of at most two batches, the next batch beginning with its links
 /// again. A batch at the ceilings, raised 8 times and signed by all three at
 /// every revision, has 1,728 links (five numbers each), 27 signature rows
-/// (64 signatures: about 9,200 characters each), 9 revisions (the plan,
-/// about 19,400 characters, and the whole signed transaction, about 39,700:
-/// about 59,700 each) and its own row. A step is 32 rows that follow one
+/// (64 binary signatures each), 9 revisions (the plan, policy and the whole
+/// signed transaction as bytes) and its own row. A step is 32 rows that follow one
 /// another in that order, so none holds more bytes than THE 9 REVISIONS
 /// WITH THE 23 SIGNATURE ROWS BEFORE THEM: every other step has fewer
 /// revisions, or links (or the batch's own row) in place of signature rows.
@@ -3003,6 +3009,10 @@ fn heavy_batches(
 /// begins with, and the one most steps are), and the same `complete` where
 /// NOTHING is expired. The figures are printed in lines that begin
 /// `MEASURED` (`cargo psibase test -p btcbridge the_worst_complete`).
+///
+/// The exact billing figures below were measured on the historical chain
+/// with text-encoded rows. Rebaseline those assertions from a full package
+/// run on the target chain before treating them as current measurements.
 ///
 /// WHAT IS HELD, (a), THE FIGURES THAT DO NOT MOVE from run to run, exactly:
 /// the rows that go; the billed bytes the transaction adds and removes, and
@@ -3086,24 +3096,33 @@ fn the_worst_complete_removes_96_rows_the_heaviest_a_batch_has_and_its_cost_is_h
         .open::<_, RevisionTable>()
         .get_index_pk()
         .range((old, 0)..=(old, u32::MAX))
-        .map(|r| psio::to_pssz(&r.plan).len() + psio::to_pssz(&r.policy).len() + r.raw.len())
+        .map(|r| psio::to_pssz(&r).len())
         .min()
         .unwrap();
     let signature_rows: Vec<usize> = chain
         .open::<_, SignatureTable>()
         .get_index_pk()
         .range((old, 0, 0)..=(old, u32::MAX, u8::MAX))
-        .map(|s| s.signatures.iter().map(String::len).sum())
+        .map(|s| {
+            assert_eq!(s.signatures.len(), HEAVY_INPUTS as usize);
+            // DER plus one byte for the sighash mode.
+            assert!(s.signatures.iter().all(|sig| sig.len() <= 73));
+            psio::to_pssz(&s).len()
+        })
         .collect();
     println!(
-        "MEASURED a batch at the ceilings: its lightest revision {lightest_revision} characters; its signature rows {} to {}",
+        "MEASURED a batch at the ceilings: its lightest revision {lightest_revision} bytes; its signature rows {} to {}",
         signature_rows.iter().min().unwrap(),
         signature_rows.iter().max().unwrap()
     );
-    assert!(lightest_revision > 59_000);
+    assert!(lightest_revision > *signature_rows.iter().max().unwrap());
+    assert!(
+        lightest_revision < 59_000,
+        "revision should stay below the old text payload"
+    );
     assert!(signature_rows
         .iter()
-        .all(|row| (9_000..10_000).contains(row)));
+        .all(|row| (4_500..5_000).contains(row)));
     // The whole transaction of a batch's last revision, as Bitcoin gets it.
     let whole = |batch: u32| -> Transaction {
         let revision = chain

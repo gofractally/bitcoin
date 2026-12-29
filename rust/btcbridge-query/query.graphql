@@ -2,6 +2,15 @@ scalar AccountNumber
 
 scalar UInt64
 
+"Signed Bitcoin transaction in wire bytes. Displayed as hexadecimal."
+scalar PayoutBytes
+
+"32-byte transaction ID in display order and an unsigned 32-bit output index."
+scalar CreditPoint
+
+"Optional 32-byte transaction ID in display order. Empty text when unassigned."
+scalar PlannedTx
+
 type Query {
   "The bridge's and the relay's state. Anybody's to read."
   bridge: Bridge!
@@ -17,17 +26,17 @@ type Query {
     after: UInt64
   ): Mine
   """
-  The Bitcoin transaction of `batch` as it is now, whole (hex), once
+  The Bitcoin transaction of `batch` as it is now, in wire bytes, once
   two of the three signers have signed it: what anybody may send to
   Bitcoin. None before that, and for no batch. Anybody's to read: it
   is public on Bitcoin as soon as it is sent.
   """
-  payout(batch: Int!): String
+  payout(batch: Int!): PayoutBytes
   """
   For each output (`<txid>:<index>`, the id as Bitcoin shows it):
   whether the bridge has credited it. At most 32 at a time.
   """
-  credited(outpoints: [String!]!): [Boolean!]
+  credited(outpoints: [CreditPoint!]!): [Boolean!]
 }
 
 "The bridge and the Bitcoin relay it reads."
@@ -117,5 +126,5 @@ type MyWithdrawal {
   batch (the batch's transaction as it is now: a raised fee makes it
   another). Empty: in no batch yet.
   """
-  txid: String!
+  txid: PlannedTx!
 }

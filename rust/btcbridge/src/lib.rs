@@ -558,7 +558,6 @@ fn prune_batches(now: u64, batches: u32, rows: u32) -> u32 {
 #[allow(non_snake_case)]
 pub mod service {
     use super::*;
-    use std::str::FromStr;
     #[action]
     fn createKeys(providers: Vec<AccountNumber>) -> Vec<u32> {
         assert_eq!(
@@ -625,12 +624,12 @@ pub mod service {
                 "BTC contract must own custody keys"
             );
             assert_eq!(key.provider, custody.provider, "Signing provider changed");
-            let mut public = btc::bitcoin::bip32::Xpub::from_str(&key.public_root)
+            let mut public = btc::bitcoin::bip32::Xpub::decode(&key.public_root)
                 .expect("Custody public key not ready");
             public.network = must(btc::network(&p.network)).into();
             assert_eq!(
-                public.to_string(),
-                p.xpubs[n],
+                public.encode(),
+                p.xpubs[n].bytes,
                 "Policy differs from signing-service public key"
             );
         }
@@ -1341,7 +1340,7 @@ pub mod service {
     #[action]
     fn complete(raw: Vec<u8>, block: [u8; 32], siblings: Vec<[u8; 32]>, position: u32) {
         let mut c = live();
-        let (tx, h, txid) = proof(&raw, block, &siblings, position);
+        let (_, h, txid) = proof(&raw, block, &siblings, position);
         let reference = TxTable::read()
             .get_index_pk()
             .get(&txid)

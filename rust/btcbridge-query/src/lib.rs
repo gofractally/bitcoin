@@ -2,6 +2,58 @@
 struct ErrorBody {
     error: String,
 }
+// HTTP /header predates the binary relay. Preserve both displayed hashes,
+// including the parent now stored only in the header itself. PSIO's default
+// byte-array JSON is uppercase and would also expose the wire-order ID.
+#[derive(psio::JsonText)]
+struct HeaderReply {
+    id: btcbridge_core::Hash32,
+    parent: btcbridge_core::Hash32,
+    height: u32,
+    raw: String,
+    chainwork: String,
+    times: Vec<u32>,
+    epoch_start: u32,
+}
+
+impl From<btcrelay::HeaderRow> for HeaderReply {
+    fn from(row: btcrelay::HeaderRow) -> Self {
+        use btcbridge_core::{hex, Hash32};
+        Self {
+            id: Hash32::internal(row.id),
+            parent: Hash32::internal(row.raw[4..36].try_into().unwrap()),
+            height: row.height,
+            raw: hex::encode(row.raw),
+            chainwork: hex::encode(row.chainwork),
+            times: row.times,
+            epoch_start: row.epoch_start,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn header_http_response_keeps_both_block_ids_in_bitcoin_display_order() {
+    let mut raw = [0; 80];
+    raw[4] = 0xab;
+    raw[35] = 0xcd;
+    let mut id = [0; 32];
+    id[31] = 0xef;
+    let reply = HeaderReply::from(btcrelay::HeaderRow {
+        id,
+        height: 42,
+        raw,
+        chainwork: [0xbc; 32],
+        times: vec![123],
+        epoch_start: 100,
+    });
+    let json = psio::to_json(&reply);
+    assert!(json.contains(&format!(r#""id":"ef{}""#, "00".repeat(31))));
+    assert!(json.contains(&format!(r#""parent":"cd{}ab""#, "00".repeat(30))));
+    assert!(json.contains(&format!(r#""raw":"{}""#, btcbridge_core::hex::encode(raw))));
+    assert!(json.contains(&format!(r#""chainwork":"{}""#, "bc".repeat(32))));
+}
+
 mod explorer;
 mod graphql;
 #[psibase::service(name = "btc+1", query = "Query")]
@@ -93,7 +145,7 @@ pub mod service {
             if path == "/header" {
                 let height = parameter(query, "height").and_then(|v| v.parse::<u32>().ok());
                 let row = height.and_then(|h| btcrelay::Wrapper::call().findAt(h));
-                return reply(200, row);
+                return reply(200, row.map(crate::HeaderReply::from));
             }
             if path == "/outpoint" {
                 let Some(txid) = parameter(query, "txid") else {

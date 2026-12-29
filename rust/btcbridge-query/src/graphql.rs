@@ -271,7 +271,7 @@ impl Query {
         })
     }
 
-    /// The Bitcoin transaction of `batch` as it is now, whole (hex), once
+    /// The Bitcoin transaction of `batch` as it is now, in wire bytes, once
     /// two of the three signers have signed it: what anybody may send to
     /// Bitcoin. None before that, and for no batch. Anybody's to read: it
     /// is public on Bitcoin as soon as it is sent.
@@ -286,7 +286,7 @@ impl Query {
         .filter(|raw| !raw.tx.is_empty())
     }
 
-    /// For each output (`<txid>:<index>`, the id as Bitcoin shows it):
+    /// For each output (32-byte displayed transaction ID and output index):
     /// whether the bridge has credited it. At most 32 at a time.
     fn credited(&self, outpoints: Vec<CreditPoint>) -> Answer<Vec<bool>> {
         if outpoints.len() > MAX_OUTPOINTS {
@@ -321,6 +321,10 @@ fn prepared_queries_match_the_published_fields_and_argument_types() {
     use prepared::{bridge, credited, mine, payout};
     use psio::graphql as q;
     let schema = q::schema_of::<Query>().unwrap();
+    let mut documented = schema.clone();
+    let checked_in = include_str!("../query.graphql");
+    documented.describe(checked_in).unwrap();
+    assert_eq!(q::to_sdl(&documented).trim_end(), checked_in.trim_end());
     for (text, signature, request) in [
         (bridge::TEXT, bridge::SIGNATURE, bridge::PQL),
         (mine::TEXT, mine::SIGNATURE, mine::PQL),

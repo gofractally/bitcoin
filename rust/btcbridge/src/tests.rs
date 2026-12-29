@@ -182,7 +182,7 @@ fn world(chain: &Chain) -> Result<World, psibase::Error> {
         .get()?;
 
     signing::Wrapper::push_from(chain, signing::SERVICE)
-        .init("11".repeat(32), providers.clone())
+        .init([0x11; 32], providers.clone())
         .get()?;
     // Before its keys exist the bridge cannot be set up.
     let keys = Wrapper::push_from(chain, APP)
@@ -200,11 +200,11 @@ fn world(chain: &Chain) -> Result<World, psibase::Error> {
         // The policy names each key as Bitcoin's regtest writes it.
         let mut public = Xpub::from_str(&root).unwrap();
         public.network = btc::bitcoin::Network::Regtest.into();
-        xpubs.push(public.to_string());
+        xpubs.push(btc::PublicRoot::from(public));
     }
     let policy = btc::Policy {
         network: "regtest".into(),
-        xpubs,
+        xpubs: xpubs.try_into().unwrap(),
         fee_rate: 2,
         max_fee_rate: 100,
         service_fee: 100,
@@ -516,7 +516,8 @@ fn a_withdrawal_is_locked_signed_by_two_providers_proven_and_retired(
     // Where the bitcoin goes: an address that is nothing of the bridge's.
     let to = {
         let key = btc::bitcoin::CompressedPublicKey(
-            Xpub::from_str(&world.policy.xpubs[2])
+            world.policy.xpubs[2]
+                .decode()
                 .unwrap()
                 .derive_pub(
                     &btc::bitcoin::secp256k1::Secp256k1::new(),
@@ -600,7 +601,10 @@ fn a_withdrawal_is_locked_signed_by_two_providers_proven_and_retired(
             )
             .unwrap();
             signing::Wrapper::push_from(&chain, world.providers[signer as usize])
-                .publishSig(link.request, signature)
+                .publishSig(
+                    link.request,
+                    signing_core::signature_bytes(&signature).unwrap(),
+                )
                 .get()?;
         }
         Wrapper::push_from(&chain, world.publisher)
@@ -901,7 +905,8 @@ fn every_change_a_page_shows_is_one_ui_event_to_whom_it_concerns(
     // A withdrawal asked for, and taken back: its row each time, whole.
     let to = {
         let key = btc::bitcoin::CompressedPublicKey(
-            Xpub::from_str(&world.policy.xpubs[2])
+            world.policy.xpubs[2]
+                .decode()
                 .unwrap()
                 .derive_pub(
                     &btc::bitcoin::secp256k1::Secp256k1::new(),
@@ -1039,7 +1044,10 @@ fn every_change_a_page_shows_is_one_ui_event_to_whom_it_concerns(
             )
             .unwrap();
             signing::Wrapper::push_from(&chain, world.providers[signer as usize])
-                .publishSig(link.request, signature)
+                .publishSig(
+                    link.request,
+                    signing_core::signature_bytes(&signature).unwrap(),
+                )
                 .get()?;
         }
         Wrapper::push_from(&chain, world.publisher)

@@ -17,10 +17,7 @@ fn fixture() -> (Policy, Vec<Xpriv>, Vec<Input>, Vec<Payment>) {
         .collect();
     let p = Policy {
         network: "regtest".into(),
-        xpubs: keys
-            .iter()
-            .map(|k| Xpub::from_priv(&secp, k).to_string())
-            .collect(),
+        xpubs: std::array::from_fn(|n| Xpub::from_priv(&secp, &keys[n]).into()),
         fee_rate: 2,
         max_fee_rate: 100,
         service_fee: 100,
@@ -129,7 +126,7 @@ fn fee_limits_duplicates_and_key_aliases_are_rejected() {
     assert!(build_plan(&p, 1, &[inputs[0].clone(), inputs[0].clone()], &payments).is_err());
     payments[1].id = 1;
     assert!(build_plan(&p, 1, &inputs, &payments).is_err());
-    p.xpubs[1] = p.xpubs[0].clone();
+    p.xpubs[1] = p.xpubs[0];
     assert!(p.validate().is_err());
 }
 #[test]

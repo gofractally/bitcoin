@@ -19,4 +19,5 @@ btcrelay = { path = "../btcrelay" }
 signing = { path = "../signing" }
 
 [dev-dependencies]
+signing-core = { path = "../signing-core" }
 serde_json = "*"

@@ -11,15 +11,13 @@ fn live() -> Policy {
     let secp = Secp256k1::new();
     Policy {
         network: "signet".into(),
-        xpubs: (1..=3)
-            .map(|i| {
-                Xpub::from_priv(
-                    &secp,
-                    &Xpriv::new_master(Network::Signet, &[i; 32]).unwrap(),
-                )
-                .to_string()
-            })
-            .collect(),
+        xpubs: [1, 2, 3].map(|i| {
+            Xpub::from_priv(
+                &secp,
+                &Xpriv::new_master(Network::Signet, &[i; 32]).unwrap(),
+            )
+            .into()
+        }),
         fee_rate: 2,
         max_fee_rate: 100,
         service_fee: 100,
