@@ -10,11 +10,8 @@ fn policy(network: &str, kind: Network) -> Policy {
     let secp = Secp256k1::new();
     Policy {
         network: network.into(),
-        xpubs: (1..=3)
-            .map(|i| {
-                Xpub::from_priv(&secp, &Xpriv::new_master(kind, &[i; 32]).unwrap()).to_string()
-            })
-            .collect(),
+        xpubs: [1, 2, 3]
+            .map(|i| Xpub::from_priv(&secp, &Xpriv::new_master(kind, &[i; 32]).unwrap()).into()),
         fee_rate: 2,
         max_fee_rate: 100,
         service_fee: 100,
@@ -36,7 +33,9 @@ fn live() -> Policy {
 }
 fn input(n: u8, value: u64) -> Input {
     Input {
-        txid: format!("{n:02x}").repeat(32),
+        txid: Hash32 {
+            display_bytes: [n; 32],
+        },
         vout: 0,
         value,
         branch: 0,
@@ -47,7 +46,9 @@ fn input(n: u8, value: u64) -> Input {
 fn pay(id: u64, script: &ScriptBuf, amount: u64, max_fee: u64) -> Payment {
     Payment {
         id,
-        script: hex::encode(script.as_bytes()),
+        script: ScriptBytes {
+            program: script.as_bytes().to_vec(),
+        },
         amount,
         max_fee,
     }
@@ -198,4 +199,32 @@ fn requests_queued_before_a_change_are_still_paid() {
     // The fixed floor still holds for whatever reaches a batch.
     assert_eq!(MIN_PAYMENT, 1000);
     assert!(build_plan(&raised, 1, &reserve, &[pay(1, &p2wpkh(), 999, 1000)]).is_err());
+}
+
+#[test]
+fn custody_roots_use_fixed_bip32_payloads_but_keep_the_text_projection() {
+    use psio::json::TextForm;
+    for (network, kind, prefix) in [
+        ("bitcoin", Network::Bitcoin, "xpub"),
+        ("signet", Network::Signet, "tpub"),
+    ] {
+        let mut p = policy(network, kind);
+        let bytes = psio::to_pssz(&p.xpubs);
+        assert_eq!(bytes.len(), 3 * 78);
+        for (key, raw) in p.xpubs.iter().zip(bytes.chunks_exact(78)) {
+            let decoded = key.decode().unwrap();
+            assert_eq!(raw, decoded.encode());
+            let text = decoded.to_string();
+            assert!(text.starts_with(prefix));
+            assert_eq!(psio::to_json(key), format!(r#""{text}""#));
+            assert_eq!(PublicRoot::from_text(&text), Some(*key));
+            assert!(PublicRoot::from_text(&format!("{text}1")).is_none());
+        }
+        let mut wrong_tag = p.clone();
+        wrong_tag.xpubs[0].bytes[..4].fill(0);
+        assert!(wrong_tag.validate().is_err());
+        p.xpubs[1].bytes[45..].fill(0);
+        assert!(p.validate().is_err());
+        assert!(custody_keys(&p, 0, 0).is_err());
+    }
 }

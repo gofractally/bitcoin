@@ -10,11 +10,8 @@ fn policy(network: &str, kind: Network) -> Policy {
     let secp = Secp256k1::new();
     Policy {
         network: network.into(),
-        xpubs: (1..=3)
-            .map(|i| {
-                Xpub::from_priv(&secp, &Xpriv::new_master(kind, &[i; 32]).unwrap()).to_string()
-            })
-            .collect(),
+        xpubs: [1, 2, 3]
+            .map(|i| Xpub::from_priv(&secp, &Xpriv::new_master(kind, &[i; 32]).unwrap()).into()),
         fee_rate: 2,
         max_fee_rate: 100,
         service_fee: 100,
@@ -185,31 +182,29 @@ fn the_policy_field_its_bounds_and_who_may_change_it() {
 }
 
 #[test]
-fn a_stored_policy_and_its_id_are_unchanged_by_the_new_field() {
+fn a_plan_binds_the_exact_binary_policy_and_reporting_window() {
+    use bitcoin::hashes::{sha256, Hash};
     let p = policy("signet", Network::Signet);
-    // The JSON of a policy with the default window is what it was before the field existed...
-    let json = serde_json::to_string(&p).unwrap();
-    assert!(!json.contains("report_blocks"));
-    assert!(json.ends_with("\"batch_seconds\":300,\"batch_size\":2,\"max_inputs\":64}"));
-    // ... a policy stored before reads as the default ...
-    let stored: Policy = serde_json::from_str(&json).unwrap();
+    let packed = psio::to_pssz(&p);
+    let stored: Policy = psio::from_pssz(&packed).unwrap();
     assert_eq!(stored, p);
     assert_eq!(stored.report_blocks, 1000);
-    // ... and its id, which open batches carry, is the hash of those same bytes.
-    use bitcoin::hashes::{sha256, Hash};
-    assert_eq!(p.id(), sha256::Hash::hash(json.as_bytes()).to_string());
-    // A plan made before the upgrade still verifies after it.
+    assert_eq!(p.id(), sha256::Hash::hash(&packed).to_byte_array());
+    assert!(psio::from_pssz::<Policy>(&packed[..3]).is_err());
     let input = Input {
-        txid: "01".repeat(32),
+        txid: Hash32 {
+            display_bytes: [1; 32],
+        },
         vout: 0,
         value: 100_000,
         branch: 0,
         index: 1,
         height: 100,
     };
-    let script = hex::encode(
-        bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([9; 20])).as_bytes(),
-    );
+    let script = ScriptBytes {
+        program: bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([9; 20]))
+            .into_bytes(),
+    };
     let plan = build_plan(
         &stored,
         1,
@@ -224,14 +219,13 @@ fn a_stored_policy_and_its_id_are_unchanged_by_the_new_field() {
     .unwrap();
     assert_eq!(plan.policy_id, p.id());
     check_plan(&p, &plan).unwrap();
-    // Only another window is written, and then the id differs for batches made afterwards.
+    let stored_plan: btcbridge_core::Plan = psio::from_pssz(&psio::to_pssz(&plan)).unwrap();
+    assert_eq!(stored_plan, plan);
     let other = with_report_blocks(&p, 2016).unwrap();
-    let json = serde_json::to_string(&other).unwrap();
-    assert!(json.ends_with("\"max_inputs\":64,\"report_blocks\":2016}"));
     assert_ne!(other.id(), p.id());
-    assert_eq!(serde_json::from_str::<Policy>(&json).unwrap(), other);
-    // Unknown fields are still refused.
-    assert!(
-        serde_json::from_str::<Policy>(&json.replace("report_blocks", "report_block")).is_err()
+    assert!(check_plan(&other, &stored_plan).is_err());
+    assert_eq!(
+        psio::from_pssz::<Policy>(&psio::to_pssz(&other)).unwrap(),
+        other
     );
 }

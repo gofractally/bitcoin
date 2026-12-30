@@ -1,4 +1,4 @@
-# Optional native rule tests. PsiDE compiles the application from pside.json.
+# Optional native rule tests. PsiDE compiles the application from app.toml.
 [workspace]
 resolver = "2"
 members = ["btcbridge-core", "signing-core"]
@@ -12,3 +12,4 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1.0.208", features = ["derive"] }
 serde_json = "1.0.120"
+psio = { git = "https://github.com/gofractally/psio.git", rev = "c9504032f069cdb49c6d6b7f6cf6a7add4a0413d" }

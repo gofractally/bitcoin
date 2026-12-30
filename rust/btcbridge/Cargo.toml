@@ -9,12 +9,16 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+tokens-service = { path = "../../libraries/tokens-service", version = "=0.29.0" }
 psio = "*"
 psibase = "*"
 psibase_macros = "*"
 psibase_service = "*"
 serde = "*"
+btcbridge-core = { path = "../../libraries/btcbridge-core" }
+btcrelay = { path = "../../libraries/btcrelay" }
+signing = { path = "../../libraries/signing" }
+
+[dev-dependencies]
+signing-core = { path = "../../libraries/signing-core" }
 serde_json = "*"
-btcbridge-core = { path = "../btcbridge-core" }
-btcrelay = { path = "../btcrelay" }
-signing = { path = "../signing" }

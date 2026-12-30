@@ -28,7 +28,7 @@ pub mod tables {
         psio::Serde,
     )]
     pub struct Config {
-        pub policy: String,
+        pub policy: btc::Policy,
         pub token: u32,
         pub treasury: AccountNumber,
         pub next_address: u32,
@@ -61,7 +61,7 @@ pub mod tables {
         pub index: u32,
         pub owner: AccountNumber,
         pub address: String,
-        pub script: String,
+        pub script: btc::ScriptBytes,
     }
     impl DepositAddress {
         #[secondary_key(1)]
@@ -84,7 +84,7 @@ pub mod tables {
     )]
     pub struct CustodyScript {
         #[primary_key]
-        pub script: String,
+        pub script: btc::ScriptBytes,
         pub branch: u32,
         pub index: u32,
         pub owner: AccountNumber,
@@ -106,25 +106,25 @@ pub mod tables {
     )]
     pub struct Utxo {
         #[primary_key]
-        pub id: String,
-        pub txid: String,
+        pub id: btc::OutputId,
+        pub txid: btc::Hash32,
         pub vout: u32,
         pub value: u64,
         pub branch: u32,
         pub index: u32,
         pub height: u32,
-        pub block: String,
+        pub block: btc::Hash32,
         pub status: u8,
         pub batch: u32,
     }
     impl Utxo {
         #[secondary_key(1)]
-        fn by_status(&self) -> (u8, u32, String) {
-            (self.status, self.height, self.id.clone())
+        fn by_status(&self) -> (u8, u32, btc::OutputId) {
+            (self.status, self.height, self.id)
         }
         pub fn input(&self) -> btc::Input {
             btc::Input {
-                txid: self.txid.clone(),
+                txid: self.txid,
                 vout: self.vout,
                 value: self.value,
                 branch: self.branch,
@@ -154,7 +154,7 @@ pub mod tables {
         pub id: u64,
         pub owner: AccountNumber,
         pub address: String,
-        pub script: String,
+        pub script: btc::ScriptBytes,
         pub amount: u64,
         pub max_fee: u64,
         pub service_fee: u64,
@@ -162,7 +162,7 @@ pub mod tables {
         pub status: u8,
         pub batch: u32,
         pub paid_fee: u64,
-        pub txid: String,
+        pub txid: btc::PaymentId,
         /// When it finished: the time (seconds since 1970) of the block that proved its payment
         /// (`complete`) or cancelled it (`cancel`). 0: open.
         pub finished: u64,
@@ -234,7 +234,7 @@ pub mod tables {
         pub created: u64,
         pub current_revision: u32,
         pub requests: Vec<u64>,
-        pub txid: String,
+        pub txid: btc::PaymentId,
         /// When it was settled: the time (seconds since 1970) of the block that proved its
         /// payment (`complete`). 0: outstanding.
         pub settled: u64,
@@ -267,11 +267,11 @@ pub mod tables {
     pub struct Revision {
         pub batch: u32,
         pub revision: u32,
-        pub plan: String,
-        pub policy: String,
+        pub plan: btc::Plan,
+        pub policy: btc::Policy,
         pub authorized_block: u32,
         pub created: u64,
-        pub raw: String,
+        pub raw: Vec<u8>,
     }
     impl Revision {
         #[primary_key]
@@ -295,7 +295,7 @@ pub mod tables {
         pub batch: u32,
         pub revision: u32,
         pub signer: u8,
-        pub signatures: Vec<String>,
+        pub signatures: Vec<Vec<u8>>,
     }
     impl SignerResponse {
         #[primary_key]
@@ -319,7 +319,7 @@ pub mod tables {
     )]
     pub struct TxRecord {
         #[primary_key]
-        pub txid: String,
+        pub txid: btc::Hash32,
         pub batch: u32,
         pub revision: u32,
     }
@@ -420,8 +420,8 @@ pub mod tables {
     )]
     pub struct Deposit {
         #[primary_key]
-        pub id: String,
-        pub txid: String,
+        pub id: btc::OutputId,
+        pub txid: btc::Hash32,
         pub vout: u32,
         pub owner: AccountNumber,
         pub address_index: u32,
@@ -433,22 +433,22 @@ pub mod tables {
         pub fee_bps: u16,
         pub publisher_bps: u16,
         pub height: u32,
-        pub block: String,
+        pub block: btc::Hash32,
         pub credited_at: u64,
     }
     impl Deposit {
         #[secondary_key(1)]
-        fn by_height(&self) -> (u32, String) {
-            (self.height, self.id.clone())
+        fn by_height(&self) -> (u32, btc::OutputId) {
+            (self.height, self.id)
         }
         #[secondary_key(2)]
-        fn by_owner(&self) -> (AccountNumber, u32, String) {
-            (self.owner, self.height, self.id.clone())
+        fn by_owner(&self) -> (AccountNumber, u32, btc::OutputId) {
+            (self.owner, self.height, self.id)
         }
         /// THE CLEAN-UP'S ORDER: by when it was credited, oldest first.
         #[secondary_key(3)]
-        fn by_credited(&self) -> (u64, String) {
-            (self.credited_at, self.id.clone())
+        fn by_credited(&self) -> (u64, btc::OutputId) {
+            (self.credited_at, self.id)
         }
     }
     /// The reporting window's closed frontier (see the core library): every Bitcoin block at or

@@ -17,10 +17,7 @@ fn fixture() -> (Policy, Vec<Xpriv>, Vec<Input>, Vec<Payment>) {
         .collect();
     let p = Policy {
         network: "regtest".into(),
-        xpubs: keys
-            .iter()
-            .map(|k| Xpub::from_priv(&secp, k).to_string())
-            .collect(),
+        xpubs: std::array::from_fn(|n| Xpub::from_priv(&secp, &keys[n]).into()),
         fee_rate: 2,
         max_fee_rate: 100,
         service_fee: 100,
@@ -34,7 +31,9 @@ fn fixture() -> (Policy, Vec<Xpriv>, Vec<Input>, Vec<Payment>) {
     };
     let inputs = vec![
         Input {
-            txid: "01".repeat(32),
+            txid: Hash32 {
+                display_bytes: [1; 32],
+            },
             vout: 0,
             value: 1_000_000,
             branch: 0,
@@ -42,7 +41,9 @@ fn fixture() -> (Policy, Vec<Xpriv>, Vec<Input>, Vec<Payment>) {
             height: 100,
         },
         Input {
-            txid: "02".repeat(32),
+            txid: Hash32 {
+                display_bytes: [2; 32],
+            },
             vout: 1,
             value: 500_000,
             branch: 0,
@@ -50,9 +51,10 @@ fn fixture() -> (Policy, Vec<Xpriv>, Vec<Input>, Vec<Payment>) {
             height: 101,
         },
     ];
-    let script = hex::encode(
-        ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([9; 20])).as_bytes(),
-    );
+    let script = ScriptBytes {
+        program: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([9; 20]))
+            .into_bytes(),
+    };
     let payments = vec![
         Payment {
             id: 1,
@@ -97,8 +99,8 @@ fn any_two_signers_preserve_transaction_identity() {
     assert!(finalize(&p, &plan, &[sigs[0].clone(), sigs[0].clone()]).is_err());
     for pair in [[0, 1], [0, 2], [1, 2]] {
         let raw = finalize(&p, &plan, &[sigs[pair[0]].clone(), sigs[pair[1]].clone()]).unwrap();
-        let tx: Transaction = decode(&raw, 100000).unwrap();
-        assert_eq!(tx.compute_txid().to_string(), plan.txid);
+        let tx: Transaction = bitcoin::consensus::deserialize(&raw).unwrap();
+        assert_eq!(tx.compute_txid(), plan.txid.as_id());
         assert!(plan.fee >= tx.vsize() as u64 * p.fee_rate);
     }
 }
@@ -124,7 +126,7 @@ fn fee_limits_duplicates_and_key_aliases_are_rejected() {
     assert!(build_plan(&p, 1, &[inputs[0].clone(), inputs[0].clone()], &payments).is_err());
     payments[1].id = 1;
     assert!(build_plan(&p, 1, &inputs, &payments).is_err());
-    p.xpubs[1] = p.xpubs[0].clone();
+    p.xpubs[1] = p.xpubs[0];
     assert!(p.validate().is_err());
 }
 #[test]
@@ -156,6 +158,12 @@ fn txid_merkle_proofs_reject_changed_outputs_and_position() {
     };
     let raw = hex::encode(serialize(&tx));
     assert!(prove_transaction(&raw, &h, &[], 0).is_ok());
+    let mut payload = serialize(&tx);
+    let (_, id) = prove_bytes(&payload, &h, &[], 0).unwrap();
+    assert_eq!(id, tx.compute_txid());
+    assert!(prove_bytes(&payload, &h, &[[0; 32]; 33], 0).is_err());
+    payload.push(0);
+    assert!(prove_bytes(&payload, &h, &[], 0).is_err());
     assert!(prove_transaction(&raw, &h, &[], 1).is_err());
     let mut changed = tx.clone();
     changed.output[0].value = Amount::from_sat(200000);

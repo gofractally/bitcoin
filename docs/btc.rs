@@ -7,7 +7,7 @@ fn createKeys() {}
 
 /// @action init
 /// @brief Initialize the bridge once after the custody providers have supplied their keys. Checks the Bitcoin network and custody policy.
-/// @param policy_json JSON custody policy including network, provider keys, limits and transaction fees.
+/// @param policy Typed custody policy including network, three 78-byte BIP32 public roots in provider order, limits, transaction fees and reporting window.
 /// @param treasury Account receiving the treasury portion of bridge fees.
 /// @auth Only the btc service account may perform this action.
 /// @return Token number created for the Bitcoin bridge.
@@ -44,16 +44,16 @@ fn setDepFees() {}
 
 /// @action relayHeaders
 /// @brief Forward headers to the Bitcoin relay. This may precede a proof in the same transaction.
-/// @param headers One to 32 linked Bitcoin headers in hexadecimal order. Use the relay’s signetHeaders for Signet.
+/// @param headers One to 32 linked headers in chain order, each 80 Bitcoin wire bytes. Use the relay’s signetHeaders for Signet.
 /// @auth Any sender may advance the bridge subject to the current bridge and relay checks.
 /// @return No value. A failed check aborts the transaction.
 fn relayHeaders() {}
 
 /// @action deposit
 /// @brief Prove a deposit within the reporting window. Credit the bound address owner after fees. Reusing a credited output is rejected.
-/// @param raw Hexadecimal Bitcoin transaction bytes.
-/// @param block Confirmed Bitcoin block hash.
-/// @param siblings Merkle sibling hashes ordered from the transaction toward the root.
+/// @param raw Serialized Bitcoin transaction, at most 400,000 wire bytes.
+/// @param block Confirmed block hash, 32 bytes in Bitcoin wire order.
+/// @param siblings Up to 32 Merkle siblings from leaf to root, each 32 bytes in Bitcoin wire order.
 /// @param position Zero-based transaction position within the block.
 /// @param vout Zero-based output index of the deposit in the proven transaction.
 /// @auth Any sender may publish a valid proof. The service verifies it before changing state.
@@ -104,9 +104,9 @@ fn gather() {}
 
 /// @action complete
 /// @brief Prove confirmation of an authorized batch transaction and settle its requests against the custody outputs.
-/// @param raw Hexadecimal Bitcoin transaction bytes.
-/// @param block Confirmed Bitcoin block hash.
-/// @param siblings Merkle sibling hashes ordered from the transaction toward the root.
+/// @param raw Serialized Bitcoin transaction, at most 400,000 wire bytes.
+/// @param block Confirmed block hash, 32 bytes in Bitcoin wire order.
+/// @param siblings Up to 32 Merkle siblings from leaf to root, each 32 bytes in Bitcoin wire order.
 /// @param position Zero-based transaction position within the block.
 /// @auth Any sender may publish a valid proof. The service verifies it before changing state.
 /// @return No value. A failed check aborts the transaction.
@@ -114,9 +114,9 @@ fn complete() {}
 
 /// @action reportSpend
 /// @brief Pause the bridge upon proof of an unexpected transaction spending a tracked output. Authorized transactions must be settled with complete.
-/// @param raw Hexadecimal Bitcoin transaction bytes.
-/// @param block Confirmed Bitcoin block hash.
-/// @param siblings Merkle sibling hashes ordered from the transaction toward the root.
+/// @param raw Serialized Bitcoin transaction, at most 400,000 wire bytes.
+/// @param block Confirmed block hash, 32 bytes in Bitcoin wire order.
+/// @param siblings Up to 32 Merkle siblings from leaf to root, each 32 bytes in Bitcoin wire order.
 /// @param position Zero-based transaction position within the block.
 /// @auth Any sender may publish a valid proof. The service verifies it before changing state.
 /// @return No value. A failed check aborts the transaction.

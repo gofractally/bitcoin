@@ -46,37 +46,29 @@ fn close(world: &mut World) {
 /// A transaction of Bitcoin's that is two blocks deep and that the relay
 /// knows: what a proof of it is made of.
 struct Proven {
-    raw: String,
-    txid: String,
-    block: String,
-    siblings: Vec<String>,
+    raw: Vec<u8>,
+    txid: btc::Hash32,
+    block: [u8; 32],
+    siblings: Vec<[u8; 32]>,
 }
 impl Proven {
     /// The output `vout` as the bridge names it.
-    fn outpoint(&self, vout: u32) -> String {
-        format!("{}:{:08x}", self.txid, vout)
+    fn outpoint(&self, vout: u32) -> btc::OutputId {
+        btc::OutputId {
+            txid: self.txid,
+            vout,
+        }
     }
     /// The publisher proves the output `vout` as a deposit.
     fn deposit(&self, chain: &Chain, world: &World, vout: u32) -> Result<(), Error> {
         Wrapper::push_from(chain, world.publisher)
-            .deposit(
-                self.raw.clone(),
-                self.block.clone(),
-                self.siblings.clone(),
-                1,
-                vout,
-            )
+            .deposit(self.raw.clone(), self.block, self.siblings.clone(), 1, vout)
             .get()
     }
     /// The publisher proves it as a batch's payment.
     fn complete(&self, chain: &Chain, world: &World) -> Result<(), Error> {
         Wrapper::push_from(chain, world.publisher)
-            .complete(
-                self.raw.clone(),
-                self.block.clone(),
-                self.siblings.clone(),
-                1,
-            )
+            .complete(self.raw.clone(), self.block, self.siblings.clone(), 1)
             .get()
     }
 }
@@ -89,9 +81,9 @@ fn confirmed(chain: &Chain, world: &mut World, tx: &Transaction) -> Result<Prove
     close(world);
     headers(chain, world, &[block, on_top])?;
     Ok(Proven {
-        raw: btc::bitcoin::consensus::encode::serialize_hex(tx),
-        txid: tx.compute_txid().to_string(),
-        block: block.block_hash().to_string(),
+        raw: btc::bitcoin::consensus::serialize(tx),
+        txid: btc::Hash32::from_id(tx.compute_txid()),
+        block: block.block_hash().to_byte_array(),
         siblings,
     })
 }
@@ -110,7 +102,7 @@ fn paid(
         .iter()
         .map(|value| TxOut {
             value: Amount::from_sat(*value),
-            script_pubkey: ScriptBuf::from_hex(&address.script).unwrap(),
+            script_pubkey: ScriptBuf::from_bytes(address.script.program.clone()),
         })
         .collect();
     confirmed(chain, world, &tx)
@@ -118,7 +110,8 @@ fn paid(
 /// An address that is nothing of the bridge's: where a withdrawal goes.
 fn outside(world: &World) -> String {
     let key = btc::bitcoin::CompressedPublicKey(
-        Xpub::from_str(&world.policy.xpubs[2])
+        world.policy.xpubs[2]
+            .decode()
             .unwrap()
             .derive_pub(
                 &btc::bitcoin::secp256k1::Secp256k1::new(),
@@ -171,11 +164,18 @@ fn signed(chain: &Chain, world: &World, batch: u32, signers: &[u8]) -> Result<Tr
             let asked = signing::Wrapper::push_from(chain, world.publisher)
                 .getRequest(link.request)
                 .get()?;
-            let signature =
-                signing_core::sign(&seed(*signer as usize), asked.key, &asked.path, &asked.hash)
-                    .unwrap();
+            let signature = signing_core::sign(
+                &seed(*signer as usize),
+                asked.key,
+                &asked.path,
+                &btc::hex::encode(asked.hash),
+            )
+            .unwrap();
             signing::Wrapper::push_from(chain, world.providers[*signer as usize])
-                .publishSig(link.request, signature)
+                .publishSig(
+                    link.request,
+                    signing_core::signature_bytes(&signature).unwrap(),
+                )
                 .get()?;
         }
         Wrapper::push_from(chain, world.publisher)
@@ -187,7 +187,7 @@ fn signed(chain: &Chain, world: &World, batch: u32, signers: &[u8]) -> Result<Tr
         .get_index_pk()
         .get(&(batch, 0))
         .unwrap();
-    Ok(btc::decode(&revision.raw, 400_000).unwrap())
+    Ok(btc::bitcoin::consensus::deserialize(&revision.raw).unwrap())
 }
 
 // ---- the rows, read from the chain's state ---------------------------------
@@ -200,9 +200,9 @@ fn deposits(chain: &Chain) -> Vec<Deposit> {
         .collect()
 }
 /// The deposits' outpoints, the one credited longest ago first.
-fn deposit_ids(chain: &Chain) -> Vec<String> {
+fn deposit_ids(chain: &Chain) -> Vec<btc::OutputId> {
     let mut rows = deposits(chain);
-    rows.sort_by_key(|d| (d.credited_at, d.id.clone()));
+    rows.sort_by_key(|d| (d.credited_at, d.id));
     rows.into_iter().map(|d| d.id).collect()
 }
 fn requests(chain: &Chain) -> Vec<Withdrawal> {
@@ -261,7 +261,7 @@ fn outputs(chain: &Chain) -> Vec<Value> {
         .collect()
 }
 /// The ids of the Bitcoin transactions the bridge fixed (the other guard).
-fn bridge_transactions(chain: &Chain) -> Vec<String> {
+fn bridge_transactions(chain: &Chain) -> Vec<btc::Hash32> {
     chain
         .open::<_, TxTable>()
         .get_index_pk()
@@ -427,7 +427,7 @@ fn a_credited_deposit_is_a_row_whole_with_its_time(chain: Chain) -> Result<(), E
             "fee_bps": 30,
             "publisher_bps": 4_000,
             "height": height,
-            "block": coin.block,
+            "block": BlockHash::from_byte_array(coin.block).to_string(),
             "credited_at": when,
         })
     );
@@ -439,7 +439,7 @@ fn a_credited_deposit_is_a_row_whole_with_its_time(chain: Chain) -> Result<(), E
     let rows = deposits(&chain);
     assert_eq!(rows.len(), 2);
     assert_eq!(
-        (rows[0].id.clone(), rows[0].value, rows[0].credited_at),
+        (rows[0].id, rows[0].value, rows[0].credited_at),
         (coin.outpoint(0), 1_000_000, when + 50)
     );
     audit_holds(&chain);
@@ -562,15 +562,15 @@ fn a_paid_request_and_its_settled_batch_have_the_time_they_were_paid(
             paid_row.status,
             paid_row.finished,
             paid_row.cancelled_from,
-            paid_row.txid.clone()
+            paid_row.txid.paid.unwrap()
         ),
-        (status::PAID, when, None, proof.txid.clone())
+        (status::PAID, when, None, proof.txid)
     );
     assert!(paid_row.paid_fee > 0);
     let settled = batch_row(&chain, made).unwrap();
     assert_eq!(
-        (settled.status, settled.settled, settled.txid),
-        (1, when, proof.txid.clone())
+        (settled.status, settled.settled, settled.txid.paid.unwrap()),
+        (1, when, proof.txid)
     );
     audit_holds(&chain);
     Ok(())
@@ -657,7 +657,7 @@ fn a_new_deposit_removes_the_two_oldest_expired_receipts_and_no_more(
         at(&chain, first + 100 * vout as u64);
         coin.deposit(&chain, &world, vout)?;
     }
-    let old: Vec<String> = (0..5).map(|vout| coin.outpoint(vout)).collect();
+    let old: Vec<btc::OutputId> = (0..5).map(|vout| coin.outpoint(vout)).collect();
     assert_eq!(deposit_ids(&chain), old);
     assert_eq!(
         deposits(&chain)
@@ -1457,7 +1457,7 @@ fn the_deposit_reads_answer_from_the_rows(chain: Chain) -> Result<(), Error> {
     low.deposit(&chain, &world, 1)?;
     middle.deposit(&chain, &world, 0)?;
     low.deposit(&chain, &world, 0)?;
-    let row = |id: String| {
+    let row = |id: btc::OutputId| {
         json!(chain
             .open::<_, DepositTable>()
             .get_index_pk()
@@ -2109,7 +2109,7 @@ fn mine_withdrawals(chain: &Chain, who: AccountNumber) -> Vec<(u64, u8)> {
             plugin::MINE_FIELDS
         ),
     );
-    read_as_the_plugin(&read)
+    read_http(&read)
         .mine
         .unwrap_or_else(|| panic!("{read}"))
         .withdrawals
@@ -2518,7 +2518,7 @@ fn mine_lists_a_request_set_aside_with_100_finished_ones_after_it(
 // ---- what the worst `complete` costs ----------------------------------------
 
 use psibase::services::token_types::{Precision, Quantity, TID};
-use psibase::services::tokens::{self, Address};
+use tokens_service::{self as tokens, Address};
 use psibase::services::virtual_server::{self, fuel_address, Billed, UI_EVENT_BILLED};
 use psibase::tester::PRODUCER_ACCOUNT;
 
@@ -2770,7 +2770,7 @@ fn complete_measured(
     let started = std::time::Instant::now();
     let done = Wrapper::push_from(&chain, world.publisher).complete(
         proof.raw.clone(),
-        proof.block.clone(),
+        proof.block,
         proof.siblings.clone(),
         1,
     );
@@ -2831,10 +2831,7 @@ fn inputs_of(chain: &Chain, batch: u32, rev: u32) -> usize {
         .get_index_pk()
         .get(&(batch, rev))
         .expect("the revision");
-    serde_json::from_str::<btc::Plan>(&revision.plan)
-        .unwrap()
-        .inputs
-        .len()
+    revision.plan.inputs.len()
 }
 /// The first `signers` of the three sign `batch`'s revision `rev`, whose
 /// links were asked for: each publishes its signature of every input, as its
@@ -2863,10 +2860,17 @@ fn revision_signed(
                     .get_index_pk()
                     .get(&link.request)
                     .expect("the signing request");
-                let signature =
-                    signing_core::sign(&seed(signer as usize), asked.key, &asked.path, &asked.hash)
-                        .unwrap();
-                signing::Wrapper::pack_from(provider).publishSig(link.request, signature)
+                let signature = signing_core::sign(
+                    &seed(signer as usize),
+                    asked.key,
+                    &asked.path,
+                    &btc::hex::encode(asked.hash),
+                )
+                .unwrap();
+                signing::Wrapper::pack_from(provider).publishSig(
+                    link.request,
+                    signing_core::signature_bytes(&signature).unwrap(),
+                )
             })
             .collect::<Vec<_>>();
         assert_eq!(published.len(), HEAVY_INPUTS as usize);
@@ -2990,9 +2994,8 @@ fn heavy_batches(
 /// step, of at most two batches, the next batch beginning with its links
 /// again. A batch at the ceilings, raised 8 times and signed by all three at
 /// every revision, has 1,728 links (five numbers each), 27 signature rows
-/// (64 signatures: about 9,200 characters each), 9 revisions (the plan,
-/// about 19,400 characters, and the whole signed transaction, about 39,700:
-/// about 59,700 each) and its own row. A step is 32 rows that follow one
+/// (64 binary signatures each), 9 revisions (the plan, policy and the whole
+/// signed transaction as bytes) and its own row. A step is 32 rows that follow one
 /// another in that order, so none holds more bytes than THE 9 REVISIONS
 /// WITH THE 23 SIGNATURE ROWS BEFORE THEM: every other step has fewer
 /// revisions, or links (or the batch's own row) in place of signature rows.
@@ -3006,6 +3009,10 @@ fn heavy_batches(
 /// begins with, and the one most steps are), and the same `complete` where
 /// NOTHING is expired. The figures are printed in lines that begin
 /// `MEASURED` (`cargo psibase test -p btcbridge the_worst_complete`).
+///
+/// The exact billing figures below were measured on the historical chain
+/// with text-encoded rows. Rebaseline those assertions from a full package
+/// run on the target chain before treating them as current measurements.
 ///
 /// WHAT IS HELD, (a), THE FIGURES THAT DO NOT MOVE from run to run, exactly:
 /// the rows that go; the billed bytes the transaction adds and removes, and
@@ -3089,24 +3096,33 @@ fn the_worst_complete_removes_96_rows_the_heaviest_a_batch_has_and_its_cost_is_h
         .open::<_, RevisionTable>()
         .get_index_pk()
         .range((old, 0)..=(old, u32::MAX))
-        .map(|r| r.plan.len() + r.policy.len() + r.raw.len())
+        .map(|r| psio::to_pssz(&r).len())
         .min()
         .unwrap();
     let signature_rows: Vec<usize> = chain
         .open::<_, SignatureTable>()
         .get_index_pk()
         .range((old, 0, 0)..=(old, u32::MAX, u8::MAX))
-        .map(|s| s.signatures.iter().map(String::len).sum())
+        .map(|s| {
+            assert_eq!(s.signatures.len(), HEAVY_INPUTS as usize);
+            // DER plus one byte for the sighash mode.
+            assert!(s.signatures.iter().all(|sig| sig.len() <= 73));
+            psio::to_pssz(&s).len()
+        })
         .collect();
     println!(
-        "MEASURED a batch at the ceilings: its lightest revision {lightest_revision} characters; its signature rows {} to {}",
+        "MEASURED a batch at the ceilings: its lightest revision {lightest_revision} bytes; its signature rows {} to {}",
         signature_rows.iter().min().unwrap(),
         signature_rows.iter().max().unwrap()
     );
-    assert!(lightest_revision > 59_000);
+    assert!(lightest_revision > *signature_rows.iter().max().unwrap());
+    assert!(
+        lightest_revision < 59_000,
+        "revision should stay below the old text payload"
+    );
     assert!(signature_rows
         .iter()
-        .all(|row| (9_000..10_000).contains(row)));
+        .all(|row| (4_500..5_000).contains(row)));
     // The whole transaction of a batch's last revision, as Bitcoin gets it.
     let whole = |batch: u32| -> Transaction {
         let revision = chain
@@ -3114,7 +3130,7 @@ fn the_worst_complete_removes_96_rows_the_heaviest_a_batch_has_and_its_cost_is_h
             .get_index_pk()
             .get(&(batch, HEAVY_BUMPS))
             .unwrap();
-        btc::decode(&revision.raw, 400_000).unwrap()
+        btc::bitcoin::consensus::deserialize(&revision.raw).unwrap()
     };
     // THE OLD ONE IS SETTLED: all its rows stay, history from here on.
     let payment = whole(old);
