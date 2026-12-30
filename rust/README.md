@@ -1,5 +1,10 @@
 # Native tests
 
+Start in a project materialized by `psidk deps fetch`. The source under
+`libraries/` is verified against `dependencies.lock`. The local Cargo
+workspace runs these same sources with the native dependencies in
+`rust/Cargo.lock`. Its vector fixtures and test harnesses stay in this repo.
+
 Use Rust 1.100, Git and a C compiler. The native workspace exercises bridge, relay and signing rules with local vectors. No chain, account, credentials or Psibase checkout is required. The service, client plugin and browser tests use PsiDE and the project manifest one directory above.
 
 ## Cargo setup

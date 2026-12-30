@@ -26,7 +26,7 @@ use btc::bitcoin::{
     TxMerkleNode, TxOut, Txid, Witness,
 };
 use btcbridge_core as btc;
-use psibase::services::tokens::Wrapper as Tokens;
+use tokens_service::Wrapper as Tokens;
 use psibase::*;
 use std::str::FromStr;
 

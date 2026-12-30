@@ -1,3 +1,6 @@
+//! Regenerate from rust/bitcoin-client-plugin. PSIO resolves schema paths
+//! against that crate’s CARGO_MANIFEST_DIR after psidk deps fetch.
+//!
 //! The Bitcoin app's live schema: what its own page reads of the bridge,
 //! as queries that are answered again when their answer changes
 //! (gofractally/psibase#2583).
@@ -609,7 +612,7 @@ pub fn took(user: &str, block: u32, type_bits: u64, data: &[u8]) -> bool {
 mod wallet {
     psio_pql_macros::pql_query! {
         pub mod held,
-        schema = "wallet-schema.bin",
+        schema = "../../deps/tokens/query.bin",
         query = "query($tokens: [Int!]!) { heldBy(tokens: $tokens) { rows { tokenId kind tag amount } more } }",
     }
 }
@@ -783,7 +786,7 @@ fn watch_wallet() {
 mod relay {
     psio_pql_macros::pql_query! {
         pub mod state,
-        schema = "relay-schema.bin",
+        schema = "../../deps/btcrelay/query.bin",
         query = "{ relay { ready network height time required first paused reason } headers { height id time confirmations provable } }",
     }
 }

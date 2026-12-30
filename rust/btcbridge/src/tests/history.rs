@@ -2518,7 +2518,7 @@ fn mine_lists_a_request_set_aside_with_100_finished_ones_after_it(
 // ---- what the worst `complete` costs ----------------------------------------
 
 use psibase::services::token_types::{Precision, Quantity, TID};
-use psibase::services::tokens::{self, Address};
+use tokens_service::{self as tokens, Address};
 use psibase::services::virtual_server::{self, fuel_address, Billed, UI_EVENT_BILLED};
 use psibase::tester::PRODUCER_ACCOUNT;
 

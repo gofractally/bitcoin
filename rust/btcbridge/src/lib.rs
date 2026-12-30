@@ -43,7 +43,7 @@
 //! for writing, and reaches an open request or an outstanding batch by no
 //! index it reads.
 use btcbridge_core as btc;
-use psibase::services::tokens::{self, Address, Wrapper as Tokens};
+use tokens_service::{self as tokens, Address, Wrapper as Tokens};
 use psibase::*;
 
 /// The type of the escrow the bridge holds for an account

@@ -15,6 +15,6 @@ psibase_macros = "*"
 psibase_service = "*"
 serde = "*"
 btcbridge = { path = "../btcbridge" }
-btcrelay = { path = "../btcrelay" }
-btcbridge-core = { path = "../btcbridge-core" }
-signing = { path = "../signing" }
+btcrelay = { path = "../../libraries/btcrelay" }
+btcbridge-core = { path = "../../libraries/btcbridge-core" }
+signing = { path = "../../libraries/signing" }
