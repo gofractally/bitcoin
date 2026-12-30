@@ -32,6 +32,6 @@ Make changes and run the tests in this repository. A platform release selects a 
 
 ## Local checks
 
-The [native tests](rust/README.md) exercise the bridge, relay and signing rules. Run `cargo test --locked --workspace --all-features` from `rust/` with Rust, Git and a C compiler. Cargo downloads the pinned PSIO source on the first run. With a local PSIO checkout and cached registry packages, run `CARGO_NET_OFFLINE=true tools/check-native.sh "$PSIBASE/external/psio/rust/psio"` from the project root. Use PsiDE for the complete service, plugin and web build.
+Follow the [native test instructions](rust/README.md) to stage a temporary Cargo workspace with the pinned libraries and run its bridge, relay and signing tests. Use PsiDE for the complete service, plugin and web build.
 
 For a private-chain rehearsal, install the corresponding block relay and the `signhash` contract before the bridge. Signing providers, finality checkpoints and an external node require separate setup. A successful browser test only exercises simulated network replies. Do not use production keys or assets on a TestUsers chain.

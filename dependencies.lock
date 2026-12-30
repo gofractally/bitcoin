@@ -285,6 +285,14 @@
       "locations": [
         "https://github.com/gofractally/tokens/tree/401e79922857133051b60d50185b1a0b97a85da0/libraries/tokens-service"
       ]
+    },
+    "ui/vendor": {
+      "publisher": "btc",
+      "handle": "bafybeiczqkjdhtgnbbgajpiqvyrtvmgxvd72sknu7kl7mbjbfeuuysphda",
+      "revision": "508e7a1bc3fa579ef13a96a807175067dce7571e",
+      "locations": [
+        "https://github.com/gofractally/bitcoin/tree/508e7a1bc3fa579ef13a96a807175067dce7571e/ui/vendor"
+      ]
     }
   }
 }

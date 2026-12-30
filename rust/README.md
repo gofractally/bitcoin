@@ -1,36 +1,29 @@
 # Native tests
 
-Start in a project materialized by `psidk deps fetch`. The source under
-`libraries/` is verified against `dependencies.lock`. The local Cargo
-workspace runs these same sources with the native dependencies in
-`rust/Cargo.lock`. Its vector fixtures and test harnesses stay in this repo.
+`psidk deps fetch` fills a shared cache. Cargo needs real files under
+`libraries/`, so run the native checks in a disposable workspace.
+The stage reads the app’s committed sources and checks library CIDs against
+`dependencies.lock`. No running chain, wallet or live RPC is required.
 
-Use Rust 1.100, Git and a C compiler. The native workspace exercises bridge, relay and signing rules with local vectors. No chain, account, credentials or Psibase checkout is required. The service, client plugin and browser tests use PsiDE and the project manifest one directory above.
-
-## Cargo setup
-
-From the Bitcoin repository root, fetch the packages and the pinned PSIO Git revision once. Subsequent runs work offline with that Cargo cache.
-
-```sh
-cd rust
-cargo fetch --locked
-cargo test --offline --locked --workspace --all-features
-```
-
-## Using a local PSIO checkout
-
-With cached registry crates and no PSIO Git cache, point the runner at the PSIO crate from a prepared Psibase checkout. The runner also uses Python 3.11 or later and tar. From the Bitcoin repository root, run
+Use Python 3.12+, Rust 1.100, Git, a C compiler and the matching `psidk`
+on PATH. Start at the Psinet root with the app, Psibase and provider
+submodules initialized. Use a clean app checkout and a new output
+directory outside the checkouts. Set `PSIO` to a clean PSIO Git checkout
+at `c9504032f069cdb49c6d6b7f6cf6a7add4a0413d`.
 
 ```sh
-CARGO_NET_OFFLINE=true tools/check-native.sh "$PSIBASE/external/psio/rust/psio"
+python3 tools/native-workspace.py apps/bitcoin ../bitcoin-native --psio "$PSIO"
+sh ../bitcoin-native/app/tools/check-native.sh "$PSIO/rust/psio"
 ```
 
-For a standalone checkout, prepare PSIO once while connected.
+For a standalone app checkout, replace `apps/bitcoin` with its path.
+The staging command still needs Psinet’s tools and Psibase checkout.
+It looks up pinned commits in Psinet’s local provider mirrors. Alternatively,
+add `--source DIR` to the first command to read `DIR/<CID>` folders
+or verified inputs under `DIR/libraries/`.
 
-```sh
-git clone https://github.com/gofractally/psio.git ../psio
-git -C ../psio checkout --detach c9504032f069cdb49c6d6b7f6cf6a7add4a0413d
-tools/check-native.sh ../psio/rust/psio
-```
+The runner exports the two pinned PSIO crates to a temporary Cargo directory source. You can also run `cargo test --locked --workspace --all-features` from the staged `app/rust` directory if Cargo can fetch the pinned PSIO Git revision or already has it cached.
 
-The runner checks the revision in `rust/Cargo.toml` and requires a clean `psio` and `psio-macros`. The pin matches Psibase `7c5cb13a14bc1841c935dbe57b0d503233a7c828`. It exports those crates to a temporary Cargo directory source and runs the locked tests. The checkout, manifests and lock stay unchanged. Set `CARGO_TARGET_DIR` to an absolute path outside the project to keep compiled artifacts.
+The runner uses the locked workspace and all features. The first run may
+need registry access. Set `CARGO_NET_OFFLINE=true` with a populated cache.
+Set `CARGO_TARGET_DIR` outside the workspace to reuse compiled artifacts.
