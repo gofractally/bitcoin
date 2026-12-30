@@ -1,8 +1,0 @@
-{
-  "name": "Bitcoin",
-  "summary": "Manage a test wallet, track confirmations and review Bitcoin bridge transfers.",
-  "category": "money",
-  "links": {
-    "source": "https://github.com/gofractally/bitcoin"
-  }
-}
