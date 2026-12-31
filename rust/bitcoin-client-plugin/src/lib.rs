@@ -234,7 +234,7 @@ async fn send(action: psibase::Action) -> Result<()> {
 async fn send_all(actions: Vec<psibase::Action>) -> Result<()> {
     let mut transaction = host::transaction();
     for action in actions {
-        transaction.add(action.method.to_string(), action.rawData.into());
+        transaction.add(action.method, action.rawData.into());
     }
     transaction.submit().await?;
     live::own_command();
@@ -539,7 +539,7 @@ impl ApiHandler for Bitcoin {
 
 psibase_client_plugin::export! {
     // (It answers live queries: a request answered more than once.)
-    contract: 2,
+    contract: 4,
     interfaces: [api::api::Tag],
     tables: [],
     dispatch: |m: psibase_client_plugin::Incoming| async move {
